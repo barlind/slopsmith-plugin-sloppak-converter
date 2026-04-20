@@ -61,6 +61,7 @@ Injects a Convert button into every library card via a `MutationObserver` that c
 ## Demucs notes
 
 - **CPU-only by default** — the bundled requirements use the pytorch CPU wheel index. A 3–4 minute track takes roughly a minute to split on a modern 8-core CPU.
+- **GPU-accelerated alternative** — for faster stem splitting, you can use the standalone [Slopsmith Demucs Server](https://github.com/byrongamatos/slopsmith-demucs-server) which runs on a separate machine with a CUDA GPU. It provides GPU-accelerated source separation via a REST API and also supports lyrics alignment via Whisper.
 - **Fallback** — if Demucs fails to import at runtime (e.g. install still in progress), the plugin reports `demucs_available: false` in its snapshot and the Convert button falls back to producing a single-stem sloppak with a visible warning. The user can re-run the job later once Demucs is available.
 - **Model choice** — `htdemucs_6s` is the 6-source variant that includes guitar and piano as distinct outputs, which is what guitar-focused Slopsmith users want. Swap it by editing `split_sloppak_stems(..., model="...")`.
 
