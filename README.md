@@ -14,6 +14,8 @@ A plugin for [Slopsmith](https://github.com/byrongamatos/slopsmith) that convert
 
 ## Installation
 
+> **Important:** This plugin must be installed inside a running [Slopsmith](https://github.com/byrongamatos/slopsmith) instance. It depends on the core `lib/sloppak_convert.py` module provided by the host app — it will not work as a standalone project.
+
 ```bash
 cd /path/to/slopsmith/plugins
 git clone https://github.com/topkoa/slopsmith-plugin-sloppak-converter.git sloppak_converter
