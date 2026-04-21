@@ -34,6 +34,28 @@ from sloppak_convert import (  # noqa: E402
 )
 
 
+# ── Check demucs availability at module load ─────────────────────────────────
+
+# Print status message about demucs availability
+if not demucs_available():
+    # Check if demucs server is configured
+    _config_dir = Path(os.environ.get("CONFIG_DIR", "/config"))
+    _config_path = _config_dir / "config.json"
+    _server_url = None
+    try:
+        if _config_path.exists():
+            import json
+            _cfg = json.loads(_config_path.read_text())
+            _server_url = _cfg.get("demucs_server_url")
+    except Exception:
+        pass
+    
+    if _server_url:
+        print(f"[sloppak_converter] Local demucs not available — using configured server ({_server_url})")
+    else:
+        print("[sloppak_converter] Local demucs not available — stem splitting will be skipped. Configure a demucs server in Settings for stem support.")
+
+
 # ── Module state ──────────────────────────────────────────────────────────────
 
 # {job_id: {...}}
