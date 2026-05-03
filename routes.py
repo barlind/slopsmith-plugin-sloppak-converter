@@ -2,8 +2,14 @@
 
 Exposes a single-worker background job queue over REST + WebSocket:
 
-    POST /api/plugins/sloppak_converter/enqueue   body: {filename, split}
+    POST /api/plugins/sloppak_converter/enqueue        body: {filename, split}
+    POST /api/plugins/sloppak_converter/enqueue_bulk   body: {filenames, split, reconvert}
     GET  /api/plugins/sloppak_converter/jobs
+    GET  /api/plugins/sloppak_converter/missing_sloppak  (same filter querystring as /api/library)
+    POST /api/plugins/sloppak_converter/cancel_queued
+    POST /api/plugins/sloppak_converter/retry_failed
+    POST /api/plugins/sloppak_converter/clear_finished
+    DELETE /api/plugins/sloppak_converter/jobs/{job_id}
     WS   /ws/plugins/sloppak_converter/events
 
 Conversion work happens in a thread pool (not the asyncio loop), streaming
@@ -13,13 +19,15 @@ progress back to every connected client via `loop.call_soon_threadsafe`.
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import sys
 import time
 import traceback
 import uuid
 from pathlib import Path
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 
 # lib/ is already on sys.path via server.py, but be defensive for reload cases.
 _LIB = Path(__file__).resolve().parents[2] / "lib"
@@ -56,6 +64,56 @@ if not demucs_available():
         print("[sloppak_converter] Local demucs not available — stem splitting will be skipped. Configure a demucs server in Settings for stem support.")
 
 
+# ── Helpers shared across enqueue paths ──────────────────────────────────────
+
+def _stem_for_psarc(psarc_filename: str) -> str:
+    """Sanitized stem used for the output `.sloppak` filename — mirrors the
+    convention in `_run_job_sync` so the disk-existence check sees the same
+    target the worker would produce."""
+    p = Path(psarc_filename)
+    return sanitize_stem(p.stem.replace("_p", "").replace("_m", ""))
+
+
+def _meta_for(filename: str) -> dict:
+    """Pull display metadata (title/artist/album/duration/tuning/arrangements)
+    out of the shared `meta_db` for one PSARC. Returns an empty dict if the
+    DB or the row is missing — callers tolerate absent fields."""
+    meta_db = _context.get("meta_db")
+    if meta_db is None or not filename:
+        return {}
+    try:
+        row = meta_db.conn.execute(
+            "SELECT title, artist, album, duration, tuning_name, arrangements "
+            "FROM songs WHERE filename = ?", (filename,)
+        ).fetchone()
+    except Exception:
+        return {}
+    if not row:
+        return {}
+    arrangements: list = []
+    try:
+        if row[5]:
+            arrangements = json.loads(row[5]) or []
+    except Exception:
+        arrangements = []
+    return {
+        "title": row[0] or "",
+        "artist": row[1] or "",
+        "album": row[2] or "",
+        "duration": float(row[3] or 0),
+        "tuning_name": row[4] or "",
+        "arrangements": arrangements,
+    }
+
+
+def _sloppak_already_exists(dlc_root: Path, psarc_filename: str) -> bool:
+    """True iff a previously-converted `.sloppak` for this PSARC already
+    sits at the canonical output path. Disk check is authoritative —
+    `_jobs[].output_path` is wiped by `clear_finished` and lost across
+    restarts, so a job-state lookup would miss legitimate previous work."""
+    return (dlc_root / "sloppak" / f"{_stem_for_psarc(psarc_filename)}.sloppak").exists()
+
+
 # ── Module state ──────────────────────────────────────────────────────────────
 
 # {job_id: {...}}
@@ -65,6 +123,12 @@ _ws_clients: set[WebSocket] = set()
 _loop: asyncio.AbstractEventLoop | None = None
 _worker_task: asyncio.Task | None = None
 _context: dict = {}
+# Pause gate. `_resume_event.set()` = running, `.clear()` = paused. Worker
+# waits on this AFTER pulling a job from the queue, so pause is observed
+# the instant any in-flight job between dequeue and execution would start —
+# but a job already in `run_in_executor` is allowed to finish (cancelling
+# an in-progress conversion mid-Demucs is out of scope per issue #107).
+_resume_event: asyncio.Event | None = None
 
 
 def _now() -> float:
@@ -164,10 +228,31 @@ def _run_job_sync(job: dict) -> None:
 
     job["output_path"] = str(out_path)
 
+    # Capture a small "what did Demucs produce" summary for the dashboard
+    # so finished rows show stems + output size instead of just "done".
+    # Failures here are non-fatal — the conversion already succeeded; the
+    # dashboard just shows nothing extra.
+    try:
+        import sloppak as _sloppak_mod  # type: ignore
+        meta = _sloppak_mod.extract_meta(out_path)
+        job["result_stems"] = list(meta.get("stem_ids", []) or [])
+        job["result_stem_count"] = int(meta.get("stem_count", 0) or 0)
+    except Exception:
+        pass
+    try:
+        job["result_size"] = out_path.stat().st_size
+    except Exception:
+        pass
+
 
 async def _worker_loop() -> None:
     while True:
         job_id = await _queue.get()
+        # Block here while the queue is paused — but only AFTER we have
+        # a job in hand, so the dequeue itself isn't blocked and the
+        # client can still see new jobs land in `queued` state.
+        if _resume_event is not None:
+            await _resume_event.wait()
         job = _jobs.get(job_id)
         if not job:
             continue
@@ -191,30 +276,52 @@ async def _worker_loop() -> None:
 # ── FastAPI setup ─────────────────────────────────────────────────────────────
 
 def setup(app: FastAPI, context: dict) -> None:
-    global _queue, _loop, _worker_task, _context
+    global _queue, _loop, _worker_task, _context, _resume_event
     _context = context
     _queue = asyncio.Queue()
+    _resume_event = asyncio.Event()
+    _resume_event.set()  # default = running
 
-    @app.on_event("startup")
-    async def _start_worker():
-        global _loop, _worker_task
-        _loop = asyncio.get_event_loop()
+    # Start worker immediately. Core's plugin loader marshals setup() back
+    # onto the event-loop thread (server.py:_route_setup_on_main), so
+    # `get_running_loop()` and `create_task` both work here. A late-
+    # registered `@app.on_event("startup")` would NOT fire because app
+    # startup has already completed by the time plugins are loaded.
+    try:
+        _loop = asyncio.get_running_loop()
         _worker_task = asyncio.create_task(_worker_loop())
         print("[sloppak_converter] worker started")
+    except RuntimeError as e:
+        print(f"[sloppak_converter] could not start worker (no running loop): {e}")
 
-    @app.post("/api/plugins/sloppak_converter/enqueue")
-    async def enqueue(data: dict):
-        filename = data.get("filename", "").strip()
-        split = bool(data.get("split", True))
+    async def _enqueue_one(filename: str, split: bool, *, reconvert: bool = False,
+                            dlc_root: Path | None = None) -> dict:
+        """Shared enqueue body. Returns either `{ok, filename, job_id}` on
+        success or `{skipped, filename, reason}` on skip. Validates filename
+        shape, dedupes against in-progress jobs, optionally honors the
+        already-converted skip. Bulk + single endpoints both go through this
+        so the rules stay in lockstep."""
         if not filename:
-            return {"error": "filename required"}
-
-        # Refuse if an in-progress job already targets this file.
+            return {"skipped": True, "filename": filename, "reason": "not_found"}
+        if not filename.lower().endswith(".psarc"):
+            return {"skipped": True, "filename": filename, "reason": "not_psarc"}
+        if dlc_root is None:
+            get_dlc = _context.get("get_dlc_dir")
+            dlc_root = get_dlc() if callable(get_dlc) else None
+        if dlc_root is None or not (dlc_root / filename).exists():
+            return {"skipped": True, "filename": filename, "reason": "not_found"}
+        if not reconvert and _sloppak_already_exists(dlc_root, filename):
+            return {"skipped": True, "filename": filename, "reason": "already_converted"}
         for j in _jobs.values():
-            if j["filename"] == filename and j["state"] in ("queued", "running"):
-                return {"error": "already queued", "job_id": j["id"]}
+            if j["filename"] == filename and j["state"] == "queued":
+                return {"skipped": True, "filename": filename, "reason": "already_queued",
+                        "job_id": j["id"]}
+            if j["filename"] == filename and j["state"] == "running":
+                return {"skipped": True, "filename": filename, "reason": "already_running",
+                        "job_id": j["id"]}
 
         job_id = uuid.uuid4().hex[:8]
+        meta = _meta_for(filename)
         job = {
             "id": job_id,
             "filename": filename,
@@ -228,18 +335,120 @@ def setup(app: FastAPI, context: dict) -> None:
             "created_at": _now(),
             "started_at": None,
             "finished_at": None,
+            "title": meta.get("title", ""),
+            "artist": meta.get("artist", ""),
+            "album": meta.get("album", ""),
+            "duration": meta.get("duration", 0),
+            "tuning_name": meta.get("tuning_name", ""),
+            "arrangements": meta.get("arrangements", []),
         }
         _jobs[job_id] = job
         await _queue.put(job_id)
         await _broadcast({"type": "job_update", "job": _public_job(job)})
-        return {"ok": True, "job_id": job_id}
+        return {"ok": True, "filename": filename, "job_id": job_id}
+
+    @app.post("/api/plugins/sloppak_converter/enqueue")
+    async def enqueue(data: dict):
+        # Single-file enqueue. Preserves the existing wire shape that
+        # screen.js's per-card / per-row buttons depend on, but routes
+        # through `_enqueue_one` so the dedupe + already-converted rules
+        # stay identical to the bulk path.
+        filename = (data.get("filename") or "").strip()
+        split = bool(data.get("split", True))
+        reconvert = bool(data.get("reconvert", False))
+        result = await _enqueue_one(filename, split, reconvert=reconvert)
+        if "ok" in result:
+            return {"ok": True, "job_id": result["job_id"]}
+        # Map the new `skipped/reason` shape back to the legacy
+        # `{error, job_id?}` shape so existing clients don't have to
+        # change.
+        msg = {
+            "not_found": "filename required" if not filename else "source PSARC not found",
+            "not_psarc": "not a PSARC",
+            "already_queued": "already queued",
+            "already_running": "already queued",
+            "already_converted": "sloppak already exists (pass reconvert=true to override)",
+        }.get(result["reason"], result["reason"])
+        out: dict = {"error": msg}
+        if "job_id" in result:
+            out["job_id"] = result["job_id"]
+        return out
+
+    @app.post("/api/plugins/sloppak_converter/enqueue_bulk")
+    async def enqueue_bulk(data: dict):
+        """Enqueue many PSARCs in one round-trip. Skips already-queued /
+        already-running / already-converted / non-PSARC / not-found
+        entries with structured `reason` codes the client can surface to
+        the user.
+
+        Body:
+            { filenames: [str], split: bool=true, reconvert: bool=false }
+        Response:
+            { enqueued: [{filename, job_id}],
+              skipped:  [{filename, reason, job_id?}] }
+        """
+        filenames = data.get("filenames") or []
+        if not isinstance(filenames, list):
+            return {"error": "filenames must be a list of strings"}
+        # Dedupe within the request itself so a sloppy client doesn't
+        # double-enqueue. Order preserved (first occurrence wins).
+        seen = set()
+        unique: list[str] = []
+        for f in filenames:
+            if not isinstance(f, str):
+                continue
+            f = f.strip()
+            if not f or f in seen:
+                continue
+            seen.add(f)
+            unique.append(f)
+
+        split = bool(data.get("split", True))
+        reconvert = bool(data.get("reconvert", False))
+        get_dlc = _context.get("get_dlc_dir")
+        dlc_root: Path | None = get_dlc() if callable(get_dlc) else None
+
+        enqueued: list[dict] = []
+        skipped: list[dict] = []
+        for fn in unique:
+            result = await _enqueue_one(fn, split, reconvert=reconvert, dlc_root=dlc_root)
+            if "ok" in result:
+                enqueued.append({"filename": result["filename"], "job_id": result["job_id"]})
+            else:
+                entry = {"filename": result["filename"], "reason": result["reason"]}
+                if "job_id" in result:
+                    entry["job_id"] = result["job_id"]
+                skipped.append(entry)
+        return {"enqueued": enqueued, "skipped": skipped}
 
     @app.get("/api/plugins/sloppak_converter/jobs")
     def list_jobs():
         return {
             "jobs": [_public_job(j) for j in _jobs.values()],
             "demucs_available": demucs_available(),
+            "paused": _resume_event is not None and not _resume_event.is_set(),
         }
+
+    @app.post("/api/plugins/sloppak_converter/pause")
+    def pause_queue():
+        """Stop consuming new jobs. The currently-running job (if any) is
+        allowed to finish — interrupting an in-flight Demucs run is out of
+        scope. Subsequent enqueues still queue normally; they wait for
+        `/resume` to be processed."""
+        if _resume_event is None:
+            return {"error": "not initialized"}
+        _resume_event.clear()
+        _schedule_broadcast({"type": "queue_state", "paused": True})
+        return {"ok": True, "paused": True}
+
+    @app.post("/api/plugins/sloppak_converter/resume")
+    def resume_queue():
+        """Resume queue processing. Worker picks up where it left off."""
+        if _resume_event is None:
+            return {"error": "not initialized"}
+        _resume_event.set()
+        _schedule_broadcast({"type": "queue_state", "paused": False})
+        return {"ok": True, "paused": False}
 
     @app.delete("/api/plugins/sloppak_converter/jobs/{job_id}")
     def cancel_job(job_id: str):
@@ -252,6 +461,145 @@ def setup(app: FastAPI, context: dict) -> None:
             return {"ok": True}
         return {"error": f"cannot cancel job in state {job['state']}"}
 
+    @app.post("/api/plugins/sloppak_converter/cancel_queued")
+    def cancel_queued():
+        """Bulk-cancel every job currently in `queued` state. Running jobs
+        are intentionally untouched (cooperative cancel of a running
+        Demucs run is out of scope; see issue #107)."""
+        n = 0
+        for job in _jobs.values():
+            if job["state"] == "queued":
+                job["state"] = "cancelled"
+                _schedule_broadcast({"type": "job_update", "job": _public_job(job)})
+                n += 1
+        return {"cancelled": n}
+
+    @app.post("/api/plugins/sloppak_converter/retry_failed")
+    async def retry_failed():
+        """Re-enqueue every job currently in `error` state as a fresh job
+        (new id, fresh `created_at`). The old error jobs are preserved
+        so the user can still inspect the failure messages — call
+        `/clear_finished` to evict them when ready. Returns the same
+        `enqueued` / `skipped` shape as `/enqueue_bulk` for symmetry."""
+        # Snapshot first — we'll mutate `_jobs` as we go and don't want
+        # to iterate a changing dict.
+        failed_filenames: list[str] = []
+        seen = set()
+        for job in list(_jobs.values()):
+            if job["state"] == "error" and job["filename"] not in seen:
+                seen.add(job["filename"])
+                failed_filenames.append(job["filename"])
+        get_dlc = _context.get("get_dlc_dir")
+        dlc_root: Path | None = get_dlc() if callable(get_dlc) else None
+        enqueued: list[dict] = []
+        skipped: list[dict] = []
+        for fn in failed_filenames:
+            # Honor the same already-queued / already-converted gates as
+            # the bulk path; the user might have re-converted manually
+            # since the failure.
+            result = await _enqueue_one(fn, True, reconvert=False, dlc_root=dlc_root)
+            if "ok" in result:
+                enqueued.append({"filename": result["filename"], "job_id": result["job_id"]})
+            else:
+                entry = {"filename": result["filename"], "reason": result["reason"]}
+                if "job_id" in result:
+                    entry["job_id"] = result["job_id"]
+                skipped.append(entry)
+        return {"enqueued": enqueued, "skipped": skipped}
+
+    @app.post("/api/plugins/sloppak_converter/clear_finished")
+    def clear_finished():
+        """Evict `done | error | cancelled` jobs from `_jobs` so the
+        dashboard doesn't grow unbounded across long-running sessions.
+        `queued` and `running` are preserved. Doesn't broadcast a
+        per-job removal event — clients should refetch the snapshot
+        on next WS reconnect or `GET /jobs` if they need a clean view.
+        The dashboard does this on its own re-render."""
+        cleared = 0
+        for job_id in list(_jobs.keys()):
+            if _jobs[job_id]["state"] in ("done", "error", "cancelled"):
+                _jobs.pop(job_id, None)
+                cleared += 1
+        # Push a fresh snapshot so connected dashboards see the cleared
+        # state without needing to reconnect.
+        _schedule_broadcast({
+            "type": "snapshot",
+            "jobs": [_public_job(j) for j in _jobs.values()],
+            "demucs_available": demucs_available(),
+            "paused": _resume_event is not None and not _resume_event.is_set(),
+        })
+        return {"cleared": cleared}
+
+    @app.get("/api/plugins/sloppak_converter/missing_sloppak")
+    def missing_sloppak(request: Request):
+        """Return the list of PSARC filenames in the library that don't
+        have a paired sloppak yet. Accepts the same filter querystring
+        as `/api/library` (`q`, `format`, `arrangements_has`, `tunings`,
+        `favorites`, etc.) so "Convert all PSARCs missing a sloppak (in
+        current view)" honors the user's active search/filters.
+
+        Server-side because client-side would walk dozens of paginated
+        `/api/library` pages; `meta_db` is already indexed and this is
+        a single SQL pass.
+        """
+        meta_db = _context.get("meta_db")
+        if meta_db is None:
+            return {"filenames": [], "count": 0,
+                    "error": "meta_db not available"}
+
+        # Pull the filter params out of the querystring and forward them
+        # to `query_page` so the result honors the user's current view.
+        # The `format` param has to be forced to 'psarc' since we're
+        # asking specifically about PSARCs that lack a sloppak — passing
+        # the user's format filter through would let `format=sloppak`
+        # short-circuit to an empty result set.
+        qp = request.query_params
+        def _split_csv(v: str) -> list[str]:
+            return [s.strip() for s in (v or "").split(",") if s.strip()]
+        def _maybe_int(v: str | None):
+            if v in ("0", "1"):
+                return int(v)
+            return None
+
+        # Query all PSARCs matching the user's filters. We page in 500-
+        # row batches to stay under the per-call clamp; full library
+        # iteration is fine for this use case (one click).
+        psarc_files: list[str] = []
+        page = 0
+        size = 100  # `query_page` clamps at 100
+        while True:
+            songs, total = meta_db.query_page(
+                q=qp.get("q", ""),
+                page=page,
+                size=size,
+                sort="artist",
+                direction="asc",
+                favorites_only=bool(int(qp.get("favorites", "0") or "0")),
+                format_filter="psarc",
+                arrangements_has=_split_csv(qp.get("arrangements_has", "")),
+                arrangements_lacks=_split_csv(qp.get("arrangements_lacks", "")),
+                stems_has=_split_csv(qp.get("stems_has", "")),
+                stems_lacks=_split_csv(qp.get("stems_lacks", "")),
+                has_lyrics=_maybe_int(qp.get("has_lyrics")),
+                tunings=_split_csv(qp.get("tunings", "")),
+            )
+            psarc_files.extend(s["filename"] for s in songs)
+            if (page + 1) * size >= total or not songs:
+                break
+            page += 1
+
+        # Disk-existence check is the source of truth (matches the
+        # `_sloppak_already_exists` helper used by the enqueue path), so
+        # the result here agrees with what the bulk enqueue would
+        # actually do.
+        get_dlc = _context.get("get_dlc_dir")
+        dlc_root: Path | None = get_dlc() if callable(get_dlc) else None
+        if dlc_root is None:
+            return {"filenames": [], "count": 0,
+                    "error": "DLC folder not configured"}
+        missing = [f for f in psarc_files if not _sloppak_already_exists(dlc_root, f)]
+        return {"filenames": missing, "count": len(missing)}
+
     @app.websocket("/ws/plugins/sloppak_converter/events")
     async def events_ws(ws: WebSocket):
         await ws.accept()
@@ -262,6 +610,7 @@ def setup(app: FastAPI, context: dict) -> None:
                 "type": "snapshot",
                 "jobs": [_public_job(j) for j in _jobs.values()],
                 "demucs_available": demucs_available(),
+                "paused": _resume_event is not None and not _resume_event.is_set(),
             })
             while True:
                 # We don't expect messages from the client — just keep alive.
