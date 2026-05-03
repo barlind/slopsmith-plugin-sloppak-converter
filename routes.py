@@ -483,21 +483,21 @@ def setup(app: FastAPI, context: dict) -> None:
         `enqueued` / `skipped` shape as `/enqueue_bulk` for symmetry."""
         # Snapshot first — we'll mutate `_jobs` as we go and don't want
         # to iterate a changing dict.
-        failed_filenames: list[str] = []
+        failed_jobs: list[tuple[str, bool]] = []
         seen = set()
         for job in list(_jobs.values()):
             if job["state"] == "error" and job["filename"] not in seen:
                 seen.add(job["filename"])
-                failed_filenames.append(job["filename"])
+                failed_jobs.append((job["filename"], job.get("split", False)))
         get_dlc = _context.get("get_dlc_dir")
         dlc_root: Path | None = get_dlc() if callable(get_dlc) else None
         enqueued: list[dict] = []
         skipped: list[dict] = []
-        for fn in failed_filenames:
+        for fn, split in failed_jobs:
             # Honor the same already-queued / already-converted gates as
             # the bulk path; the user might have re-converted manually
             # since the failure.
-            result = await _enqueue_one(fn, True, reconvert=False, dlc_root=dlc_root)
+            result = await _enqueue_one(fn, split, reconvert=False, dlc_root=dlc_root)
             if "ok" in result:
                 enqueued.append({"filename": result["filename"], "job_id": result["job_id"]})
             else:
