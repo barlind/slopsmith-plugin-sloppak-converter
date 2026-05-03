@@ -32,14 +32,6 @@ jobs:
           pip install -r requirements.txt
           pip install -r requirements-test.txt
 
-      - name: Install host runtime deps (needed by lib/sloppak_convert)
-        working-directory: slopsmith
-        run: |
-          # Best-effort: the plugin's tests stub the heavy convert calls
-          # and don't actually invoke Demucs / pydub, so missing optional
-          # deps shouldn't fail the suite.
-          pip install -r requirements.txt || true
-
       - name: Run tests
         working-directory: plugin
         env:

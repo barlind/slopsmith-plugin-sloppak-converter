@@ -105,6 +105,17 @@
         return filename.toLowerCase().endsWith('.psarc');
     }
 
+    /** Strip common PSARC suffixes (_p, _m) and the .psarc extension to
+     *  produce a human-readable song name suitable for accessible labels. */
+    function songNameFromFilename(fn) {
+        return fn.replace(/_(p|m)\.psarc$|\.psarc$/i, '');
+    }
+
+    /** Set a per-song accessible label on a bulk-selection checkbox. */
+    function setCheckboxAriaLabel(cb, fn) {
+        cb.setAttribute('aria-label', `Select ${songNameFromFilename(fn)} for bulk conversion`);
+    }
+
     function injectIntoCard(card) {
         if (card.querySelector('button.sloppak-convert-btn')) return;
         const fn = entryFilename(card);
@@ -310,6 +321,7 @@
         cb.className = 'sloppak-card-checkbox';
         cb.dataset.sloppakBulkFilename = fn;
         cb.checked = selected.has(fn);
+        setCheckboxAriaLabel(cb, fn);
         cb.title = 'Select for bulk conversion';
         cb.onclick = (ev) => { ev.stopPropagation(); toggleSelected(fn, cb.checked); };
         // Don't let the click bubble to the card's playSong handler.
@@ -328,6 +340,7 @@
         cb.className = 'sloppak-row-checkbox';
         cb.dataset.sloppakBulkFilename = fn;
         cb.checked = selected.has(fn);
+        setCheckboxAriaLabel(cb, fn);
         cb.title = 'Select for bulk conversion';
         cb.onclick = (ev) => { ev.stopPropagation(); toggleSelected(fn, cb.checked); };
         cb.onmousedown = (ev) => ev.stopPropagation();
@@ -482,7 +495,15 @@
             window._applyLibFiltersToParams(params);
         }
         const r = await fetch(`${API}/missing_sloppak?${params.toString()}`);
+        if (!r.ok) {
+            alert(`Error checking for missing sloppaks: ${r.status} ${r.statusText}`);
+            return;
+        }
         const data = await r.json();
+        if (data.error) {
+            alert(`Error: ${data.error}`);
+            return;
+        }
         const filenames = data.filenames || [];
         if (!filenames.length) {
             alert('No PSARCs missing a sloppak in the current view.');
