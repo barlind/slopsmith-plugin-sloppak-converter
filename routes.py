@@ -291,8 +291,10 @@ def setup(app: FastAPI, context: dict) -> None:
     # while new enqueues go to the new queue, silently stalling all jobs.
     def _fill_queue_from_jobs():
         """Re-enqueue jobs that are still marked 'queued' in _jobs but aren't
-        yet in the new queue.  Called whenever a fresh _queue is created so
-        that an existing backlog survives a worker restart or plugin re-setup."""
+        yet in the new queue.  Called immediately after a fresh _queue is
+        created (always asyncio.Queue()) so the queue is empty at that point —
+        no duplicates are possible since each job_id appears at most once in
+        the dict and the old queue has been replaced."""
         for job in _jobs.values():
             if job.get('state') == 'queued':
                 _queue.put_nowait(job['id'])

@@ -1079,7 +1079,12 @@
     // → checkConvDashboardMount → renderConvQueue → …).
     function checkConvDashboardMount() {
         if (!document.getElementById('conv-summary')) {
-            convDashboardMounted = false;
+            if (convDashboardMounted) {
+                // Dashboard was just removed; clear both mount flags so the
+                // next mount gets a clean initial render and a fresh delegate.
+                convDashboardMounted = false;
+                convClickDelegateRoot = null;
+            }
             return;
         }
         ensureConvClickDelegate();
