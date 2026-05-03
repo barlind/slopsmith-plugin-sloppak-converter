@@ -278,18 +278,23 @@ async def _worker_loop() -> None:
 def setup(app: FastAPI, context: dict) -> None:
     global _queue, _loop, _worker_task, _context, _resume_event
     _context = context
-    _queue = asyncio.Queue()
-    _resume_event = asyncio.Event()
-    _resume_event.set()  # default = running
 
     # Start worker immediately. Core's plugin loader marshals setup() back
     # onto the event-loop thread (server.py:_route_setup_on_main), so
     # `get_running_loop()` and `create_task` both work here. A late-
     # registered `@app.on_event("startup")` would NOT fire because app
     # startup has already completed by the time plugins are loaded.
+    #
+    # _queue and _resume_event are only (re)created when a new worker is
+    # actually started.  Recreating them unconditionally would orphan the
+    # existing worker: it would keep blocking on the old queue's `get()`
+    # while new enqueues go to the new queue, silently stalling all jobs.
     try:
         _loop = asyncio.get_running_loop()
         if _worker_task is None or _worker_task.done():
+            _queue = asyncio.Queue()
+            _resume_event = asyncio.Event()
+            _resume_event.set()  # default = running
             _worker_task = asyncio.create_task(_worker_loop())
             print("[sloppak_converter] worker started")
         else:
@@ -300,6 +305,9 @@ def setup(app: FastAPI, context: dict) -> None:
         # Register a startup handler so the worker is created as soon as the
         # ASGI lifespan fires. The guard prevents double-start if the try
         # branch ran first on a subsequent hot-reload.
+        _queue = asyncio.Queue()
+        _resume_event = asyncio.Event()
+        _resume_event.set()  # default = running
         print("[sloppak_converter] no running loop at setup; worker will start on app startup")
 
         @app.on_event("startup")

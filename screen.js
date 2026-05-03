@@ -413,10 +413,12 @@
         if (!countEl || !hiddenEl) return;
         countEl.textContent = `${selected.size} selected`;
         // Compute "not in current view" by counting selected filenames
-        // that don't match any visible card/row.
+        // that don't match any *visible* card/row.  Only include checkboxes
+        // whose offsetParent is non-null so that cards in hidden tabs or
+        // sections (display:none ancestors) are excluded from the tally.
         const visible = new Set();
         document.querySelectorAll('[data-sloppak-bulk-filename]')
-            .forEach(cb => visible.add(cb.dataset.sloppakBulkFilename));
+            .forEach(cb => { if (cb.offsetParent !== null) visible.add(cb.dataset.sloppakBulkFilename); });
         let hidden = 0;
         for (const fn of selected) if (!visible.has(fn)) hidden++;
         if (hidden > 0) {
@@ -729,6 +731,11 @@
             let data;
             try { data = JSON.parse(ev.data); } catch (_) { return; }
             if (data.type === 'snapshot') {
+                // Any job ID in this snapshot that the client hasn't seen
+                // before counts as a "new job": reset the dismiss state so
+                // work that arrived while the socket was offline still shows
+                // in the floating panel (mirrors the job_update behaviour).
+                const hasNewJob = (data.jobs || []).some(j => !convJobsById.has(j.id));
                 demucsAvailable = !!data.demucs_available;
                 convPaused = !!data.paused;
                 jobsByFilename.clear();
@@ -737,6 +744,7 @@
                     jobsByFilename.set(j.filename, j);
                     convJobsById.set(j.id, j);
                 }
+                if (hasNewJob) panelDismissed = false;
                 refreshAllButtons();
                 renderPanel();
                 renderConvQueue();
