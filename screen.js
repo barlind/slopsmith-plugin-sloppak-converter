@@ -169,6 +169,9 @@
     const selected = new Set();
     let bulkMode = false;
     let reconvertOpt = false;
+    // Tracks whether the Favorites screen is currently active so
+    // doConvertMissing can forward favorites=1 to the server.
+    let _onFavoritesScreen = false;
     try {
         const raw = sessionStorage.getItem(SEL_KEY);
         if (raw) JSON.parse(raw).forEach(f => selected.add(f));
@@ -487,6 +490,9 @@
         if (sort) params.set('sort', sort);
         if (direction) params.set('direction', direction);
         if (format) params.set('format', format);
+        // When the user is browsing their Favorites, scope the missing-sloppak
+        // query to favorites only so the queued set matches what they see.
+        if (_onFavoritesScreen) params.set('favorites', '1');
         // Filter-drawer state lives in core's `_libFilters`. Forward it
         // verbatim if the helper is available.
         if (typeof window._applyLibFiltersToParams === 'function') {
@@ -511,7 +517,7 @@
         const er = await fetch(`${API}/enqueue_bulk`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ filenames, split: demucsAvailable, reconvert: false }),
+            body: JSON.stringify({ filenames, split: demucsAvailable, reconvert: reconvertOpt }),
         });
         announceBulkResult(await er.json());
     }
@@ -1051,6 +1057,9 @@
                 // slopsmith.emit dispatches CustomEvent; payload lives in .detail
                 const id = ev && ev.detail && ev.detail.id;
                 if (!id) return;
+                // Track the favorites screen so doConvertMissing can filter
+                // to the user's current favorites-only view.
+                _onFavoritesScreen = (id === 'favorites');
                 // Suppress the bulk bar while on the Conversions dashboard —
                 // bulk actions (Convert selected / Convert missing) only make
                 // sense from the library workflow screens.

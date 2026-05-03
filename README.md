@@ -84,9 +84,12 @@ Injects a Convert button into every library card via a `MutationObserver` that c
 
 ## Testing
 
-Tests live in `tests/` and stub the heavy `convert_psarc_to_sloppak` / `split_sloppak_stems` calls so they don't actually shell out to Demucs. The `routes.py` module imports from the host's `lib/`, so the test runner needs a Slopsmith checkout on disk:
+Tests live in `tests/` and stub the heavy `convert_psarc_to_sloppak` / `split_sloppak_stems` calls so they don't actually shell out to Demucs. The `routes.py` module imports from the host's `lib/`, so the test runner needs a Slopsmith checkout on disk and the host's own transitive deps (`pycryptodome` and `pyyaml`):
 
 ```bash
+# Install test requirements:
+pip install -r requirements-test.txt pycryptodome pyyaml
+
 # Either set SLOPSMITH_ROOT explicitly:
 SLOPSMITH_ROOT=/path/to/slopsmith pytest tests/ -v
 
