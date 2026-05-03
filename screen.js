@@ -1005,6 +1005,7 @@
     // re-bind on every render. Dispatches by data-attribute set in
     // queue.html and convJobRow().
     let convClickDelegateRoot = null;
+    let convDashboardMounted = false;
     const convClickDelegateHandler = (ev) => {
         const filter = ev.target.closest('[data-conv-filter]');
         if (filter) {
@@ -1072,9 +1073,18 @@
     // Watch for the dashboard DOM appearing (it's mounted lazily when
     // core injects the plugin's screen.html). Once the summary
     // element exists we install the click delegate and seed the table.
+    // The mount flag prevents renderConvQueue() being called on every
+    // subsequent DOM mutation (which would create a self-sustaining
+    // render loop: renderConvQueue writes to the DOM → observer fires
+    // → checkConvDashboardMount → renderConvQueue → …).
     function checkConvDashboardMount() {
-        if (document.getElementById('conv-summary')) {
-            ensureConvClickDelegate();
+        if (!document.getElementById('conv-summary')) {
+            convDashboardMounted = false;
+            return;
+        }
+        ensureConvClickDelegate();
+        if (!convDashboardMounted) {
+            convDashboardMounted = true;
             renderConvQueue();
         }
     }

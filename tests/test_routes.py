@@ -714,3 +714,46 @@ def test_setup_deferred_worker_starts_on_lifespan(plugin_routes, tmp_path):
             "_worker_task must be set after the ASGI startup handler fires"
         )
 
+
+def test_setup_repopulates_queue_with_existing_queued_jobs(plugin_routes, tmp_path):
+    """When setup() creates a fresh _queue (e.g. on worker restart), any
+    jobs already in _jobs with state='queued' must be re-enqueued so they
+    are not silently stranded when the new worker starts draining."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+
+    # Pre-seed _jobs with one queued job before setup() runs.
+    plugin_routes._jobs["pre-existing-id"] = {
+        "id": "pre-existing-id",
+        "filename": "song_p.psarc",
+        "state": "queued",
+        "split": False,
+    }
+
+    async def _run():
+        app = FastAPI()
+        context = {"get_dlc_dir": lambda: dlc, "config_dir": dlc}
+        # Force worker_task to None so setup() creates a fresh queue.
+        plugin_routes._worker_task = None
+        plugin_routes.setup(app, context)
+
+        assert plugin_routes._queue is not None, "_queue must be created by setup()"
+        assert not plugin_routes._queue.empty(), (
+            "pre-existing queued job must be placed in the new _queue"
+        )
+        job_id = plugin_routes._queue.get_nowait()
+        assert job_id == "pre-existing-id", (
+            "the re-enqueued item must match the stranded job's id"
+        )
+
+        # Clean up worker task.
+        task = plugin_routes._worker_task
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    asyncio.run(_run())
+

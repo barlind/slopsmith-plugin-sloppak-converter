@@ -289,12 +289,21 @@ def setup(app: FastAPI, context: dict) -> None:
     # actually started.  Recreating them unconditionally would orphan the
     # existing worker: it would keep blocking on the old queue's `get()`
     # while new enqueues go to the new queue, silently stalling all jobs.
+    def _fill_queue_from_jobs():
+        """Re-enqueue jobs that are still marked 'queued' in _jobs but aren't
+        yet in the new queue.  Called whenever a fresh _queue is created so
+        that an existing backlog survives a worker restart or plugin re-setup."""
+        for job in _jobs.values():
+            if job.get('state') == 'queued':
+                _queue.put_nowait(job['id'])
+
     try:
         _loop = asyncio.get_running_loop()
         if _worker_task is None or _worker_task.done():
             _queue = asyncio.Queue()
             _resume_event = asyncio.Event()
             _resume_event.set()  # default = running
+            _fill_queue_from_jobs()
             _worker_task = asyncio.create_task(_worker_loop())
             print("[sloppak_converter] worker started")
         else:
@@ -313,6 +322,7 @@ def setup(app: FastAPI, context: dict) -> None:
             _queue = asyncio.Queue()
             _resume_event = asyncio.Event()
             _resume_event.set()  # default = running
+            _fill_queue_from_jobs()
             print("[sloppak_converter] no running loop at setup; worker will start on app startup")
 
             @app.on_event("startup")

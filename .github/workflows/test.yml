@@ -18,6 +18,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: byrongamatos/slopsmith
+          ref: 2d7dee65d09e15faf4a3a74e8195f32db93a6283
           path: slopsmith
 
       - name: Set up Python
