@@ -219,8 +219,7 @@
                 display: none;
                 gap: 8px; flex-wrap: wrap; align-items: center;
             }
-            body.sloppak-bulk-mode #sloppak-bulk-bar { display: flex; }
-            body.sloppak-on-converter-screen #sloppak-bulk-bar { display: none !important; }
+            body.sloppak-bulk-mode.sloppak-on-bulk-screen #sloppak-bulk-bar { display: flex; }
             #sloppak-bulk-bar .sb-btn {
                 background: rgba(160, 120, 255, 0.15);
                 color: #e9d5ff;
@@ -1021,12 +1020,20 @@
         }
         const retryOne = ev.target.closest('[data-conv-retry]');
         if (retryOne) {
+            const retryFn = retryOne.dataset.convRetry;
+            // Use the most-recent job's split flag for this filename rather
+            // than the stale dataset attribute on the specific row.  When the
+            // dashboard shows multiple error entries for the same file, an
+            // older row's split value can be out of date; jobsByFilename
+            // always holds the latest state for each filename.
+            const latestJob = jobsByFilename.get(retryFn);
+            const retrySplit = latestJob ? !!latestJob.split : demucsAvailable;
             fetch(`${API}/enqueue_bulk`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
-                    filenames: [retryOne.dataset.convRetry],
-                    split: retryOne.dataset.convRetrySplit !== '0',
+                    filenames: [retryFn],
+                    split: retrySplit,
                     reconvert: true,
                 }),
             }).catch(() => {});
@@ -1088,11 +1095,12 @@
                 // Track the favorites screen so doConvertMissing can filter
                 // to the user's current favorites-only view.
                 _onFavoritesScreen = (id === 'favorites');
-                // Suppress the bulk bar while on the Conversions dashboard —
-                // bulk actions (Convert selected / Convert missing) only make
-                // sense from the library workflow screens.
-                document.body.classList.toggle('sloppak-on-converter-screen',
-                                               id === OUR_SCREEN_ID);
+                // The bulk bar (Convert selected / Convert missing) only makes
+                // sense on the library workflow screens.  Hide it everywhere
+                // else — including the Conversions dashboard and any other
+                // plugin or app screen the user might visit.
+                document.body.classList.toggle('sloppak-on-bulk-screen',
+                                               id === 'library' || id === 'favorites');
                 if (id === OUR_SCREEN_ID) {
                     try { localStorage.setItem(LAST_SCREEN_KEY, id); } catch (_) {}
                 } else {
@@ -1102,6 +1110,18 @@
                 }
             });
         }
+        // Sync screen-dependent state immediately at boot so that a hard
+        // refresh while on Favorites (or any other screen) starts with the
+        // correct state without waiting for the first screen:changed event.
+        // Slopsmith uses hash routing; the hash holds the current screen id.
+        (function _syncInitialScreenState() {
+            const hash = window.location.hash.replace(/^#\/?/, '');
+            // If the hash is empty the app is on the default Library screen.
+            const screenId = hash || 'library';
+            _onFavoritesScreen = (screenId === 'favorites');
+            document.body.classList.toggle('sloppak-on-bulk-screen',
+                screenId === 'library' || screenId === 'favorites');
+        })();
         // On boot, if the last screen was ours and the container exists,
         // navigate. Wait a tick so other plugins / core finish their own
         // boot navigation first.
