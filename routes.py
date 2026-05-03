@@ -492,24 +492,32 @@ def setup(app: FastAPI, context: dict) -> None:
         }
 
     @app.post("/api/plugins/sloppak_converter/pause")
-    def pause_queue():
+    async def pause_queue():
         """Stop consuming new jobs. The currently-running job (if any) is
         allowed to finish — interrupting an in-flight Demucs run is out of
         scope. Subsequent enqueues still queue normally; they wait for
-        `/resume` to be processed."""
+        `/resume` to be processed.
+
+        MUST be `async def` (not sync). Starlette runs sync endpoints in
+        a threadpool; `asyncio.Event.clear()/.set()` called from a
+        non-loop thread is not thread-safe — the worker awaiting
+        `_resume_event.wait()` could fail to wake on resume, leaving one
+        job orphaned in queued state while later enqueues drain past it
+        (slopsmith-plugin-sloppak-converter#?)."""
         if _resume_event is None:
             return {"error": "not initialized"}
         _resume_event.clear()
-        _schedule_broadcast({"type": "queue_state", "paused": True})
+        await _broadcast({"type": "queue_state", "paused": True})
         return {"ok": True, "paused": True}
 
     @app.post("/api/plugins/sloppak_converter/resume")
-    def resume_queue():
-        """Resume queue processing. Worker picks up where it left off."""
+    async def resume_queue():
+        """Resume queue processing. Worker picks up where it left off.
+        See `pause_queue` for why this MUST be async."""
         if _resume_event is None:
             return {"error": "not initialized"}
         _resume_event.set()
-        _schedule_broadcast({"type": "queue_state", "paused": False})
+        await _broadcast({"type": "queue_state", "paused": False})
         return {"ok": True, "paused": False}
 
     @app.delete("/api/plugins/sloppak_converter/jobs/{job_id}")
