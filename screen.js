@@ -1120,8 +1120,11 @@
                 // sense on the library workflow screens.  Hide it everywhere
                 // else — including the Conversions dashboard and any other
                 // plugin or app screen the user might visit.
+                // Core's library screen id is 'home' (not 'library' — that's
+                // the route name, not the DOM id). The favorites screen id
+                // matches its route.
                 document.body.classList.toggle('sloppak-on-bulk-screen',
-                                               id === 'library' || id === 'favorites');
+                                               id === 'home' || id === 'favorites');
                 if (id === OUR_SCREEN_ID) {
                     try { localStorage.setItem(LAST_SCREEN_KEY, id); } catch (_) {}
                 } else {
@@ -1136,12 +1139,15 @@
         // correct state without waiting for the first screen:changed event.
         // Slopsmith uses hash routing; the hash holds the current screen id.
         (function _syncInitialScreenState() {
-            const hash = window.location.hash.replace(/^#\/?/, '');
-            // If the hash is empty the app is on the default Library screen.
-            const screenId = hash || 'library';
+            // Slopsmith doesn't actually use hash routing; the visible
+            // screen is whichever .screen has the `active` class. Default
+            // is `#home` (set in index.html). Read that directly so a hard
+            // refresh on Favorites starts with the bar showing.
+            const active = document.querySelector('.screen.active');
+            const screenId = (active && active.id) || 'home';
             _onFavoritesScreen = (screenId === 'favorites');
             document.body.classList.toggle('sloppak-on-bulk-screen',
-                screenId === 'library' || screenId === 'favorites');
+                screenId === 'home' || screenId === 'favorites');
         })();
         // On boot, if the last screen was ours and the container exists,
         // navigate. Wait a tick so other plugins / core finish their own
