@@ -494,10 +494,10 @@ def setup(app: FastAPI, context: dict) -> None:
         enqueued: list[dict] = []
         skipped: list[dict] = []
         for fn, split in failed_jobs:
-            # Honor the same already-queued / already-converted gates as
-            # the bulk path; the user might have re-converted manually
-            # since the failure.
-            result = await _enqueue_one(fn, split, reconvert=False, dlc_root=dlc_root)
+            # Use reconvert=True so jobs that failed *after* the .sloppak
+            # was written (e.g. during stem splitting) are not silently
+            # skipped by the already_converted gate.
+            result = await _enqueue_one(fn, split, reconvert=True, dlc_root=dlc_root)
             if "ok" in result:
                 enqueued.append({"filename": result["filename"], "job_id": result["job_id"]})
             else:
@@ -547,13 +547,22 @@ def setup(app: FastAPI, context: dict) -> None:
             return {"filenames": [], "count": 0,
                     "error": "meta_db not available"}
 
+        qp = request.query_params
+
+        # Respect the user's format filter: if they've narrowed to a
+        # non-PSARC format (e.g. sloppak), there are no PSARCs in the
+        # current view so return an empty result immediately instead of
+        # returning PSARCs that are not visible to the user.
+        user_format = qp.get("format", "").strip()
+        if user_format and user_format != "psarc":
+            return {"filenames": [], "count": 0}
+
         # Pull the filter params out of the querystring and forward them
         # to `query_page` so the result honors the user's current view.
         # The `format` param has to be forced to 'psarc' since we're
         # asking specifically about PSARCs that lack a sloppak — passing
         # the user's format filter through would let `format=sloppak`
         # short-circuit to an empty result set.
-        qp = request.query_params
         def _split_csv(v: str) -> list[str]:
             return [s.strip() for s in (v or "").split(",") if s.strip()]
         def _maybe_int(v: str | None):

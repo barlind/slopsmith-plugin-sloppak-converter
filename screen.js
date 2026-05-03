@@ -841,7 +841,7 @@
         const action = j.state === 'queued'
             ? `<button type="button" data-conv-cancel="${escAttr(j.id)}" class="text-xs text-gray-400 hover:text-red-300 transition">Cancel</button>`
             : j.state === 'error'
-                ? `<button type="button" data-conv-retry="${escAttr(j.filename)}" class="text-xs text-gray-400 hover:text-accent-light transition">Retry</button>`
+                ? `<button type="button" data-conv-retry="${escAttr(j.filename)}" data-conv-retry-split="${j.split ? '1' : '0'}" class="text-xs text-gray-400 hover:text-accent-light transition">Retry</button>`
                 : '';
         const message = j.message ? `<div class="text-xs text-gray-600 truncate mt-0.5">${escAttr(j.message)}</div>` : '';
 
@@ -963,7 +963,11 @@
             fetch(`${API}/enqueue_bulk`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ filenames: [retryOne.dataset.convRetry] }),
+                body: JSON.stringify({
+                    filenames: [retryOne.dataset.convRetry],
+                    split: retryOne.dataset.convRetrySplit !== '0',
+                    reconvert: true,
+                }),
             }).catch(() => {});
             return;
         }
