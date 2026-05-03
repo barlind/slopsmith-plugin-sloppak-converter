@@ -4,8 +4,13 @@ A plugin for [Slopsmith](https://github.com/byrongamatos/slopsmith) that convert
 
 ## Features
 
-- **Convert button on every PSARC library card** — one click enqueues a background job
-- **Floating progress panel** — active jobs and their stage (extracting → splitting → packing) are shown live in the lower-right, auto-dismissing when done
+- **Bulk select + convert** — toggle Select mode in the library, tick whichever PSARCs you want, and queue them in one click. Selection survives filter changes and reloads.
+- **"Convert all PSARCs missing a sloppak (in current view)"** — server walks the library, intersects with what's already on disk, and queues just the gaps. Honors your active search / format / tuning / favorites filters.
+- **Conversions dashboard** — dedicated nav tab with a live job queue: state filter chips, per-job state badge, progress bar, song metadata (artist / title / album / duration / tuning / arrangement chips), and a post-conversion result line on done jobs (stems Demucs produced, output size, elapsed time). Header has Pause/Resume, Cancel all queued, Retry failed, Clear finished.
+- **Pause / resume the queue** — stop processing without losing what's queued. The currently-running job finishes; new jobs sit until you resume.
+- **Convert button on every PSARC library card** — one click still enqueues a single job
+- **Floating progress panel** — active jobs and their stage (extracting → splitting → packing) shown live in the lower-right, with `Open queue →` and `×` dismiss controls. Dismissal auto-resets when a fresh job arrives so you don't miss new work.
+- **Reload-stickiness** — if you're on the Conversions tab when you refresh the browser, you stay on it instead of bouncing back to Library.
 - **Serial job queue** — one conversion at a time, so Demucs doesn't fight itself for CPU
 - **Live progress over WebSocket** — every connected tab sees the same job state in real time
 - **Automatic library refresh on completion** — the new `.sloppak` appears in the library grid without a manual rescan
@@ -41,10 +46,16 @@ PSARCs whose tuning is not E Standard will convert fine — use the core Retune 
 
 A single-worker asyncio queue:
 
-- `POST /api/plugins/sloppak_converter/enqueue  {filename, split}` — schedules a job
-- `GET  /api/plugins/sloppak_converter/jobs` — current state of all jobs
+- `POST /api/plugins/sloppak_converter/enqueue  {filename, split, reconvert?}` — schedules a single job (legacy wire shape preserved for the per-card / per-row buttons)
+- `POST /api/plugins/sloppak_converter/enqueue_bulk  {filenames, split, reconvert}` — schedules many; returns `{enqueued, skipped}` with per-item reason codes (`already_queued`, `already_running`, `already_converted`, `not_found`, `not_psarc`)
+- `GET  /api/plugins/sloppak_converter/missing_sloppak?<library filter querystring>` — PSARCs in the user's current view that don't have a paired sloppak yet
+- `POST /api/plugins/sloppak_converter/cancel_queued` — flip every queued job to cancelled (running untouched)
+- `POST /api/plugins/sloppak_converter/retry_failed` — re-enqueue every error job as a fresh job; old error rows preserved
+- `POST /api/plugins/sloppak_converter/clear_finished` — evict `done | error | cancelled` jobs
+- `POST /api/plugins/sloppak_converter/pause` / `POST .../resume` — gate the worker without losing queued work
+- `GET  /api/plugins/sloppak_converter/jobs` — current state of all jobs (+ `paused` + `demucs_available`)
 - `DELETE /api/plugins/sloppak_converter/jobs/{id}` — cancel a queued (not running) job
-- `WS  /ws/plugins/sloppak_converter/events` — snapshot on connect plus live `job_update` broadcasts
+- `WS  /ws/plugins/sloppak_converter/events` — snapshot on connect plus live `job_update` and `queue_state` broadcasts
 
 The worker runs the actual conversion in a thread-pool executor and pushes progress updates via `loop.call_soon_threadsafe`, so the asyncio loop stays responsive. The conversion pipeline itself lives in the Slopsmith core repo at `lib/sloppak_convert.py`:
 
@@ -70,6 +81,20 @@ Injects a Convert button into every library card via a `MutationObserver` that c
 - Slopsmith with `.sloppak` format support and the `lib/sloppak_convert.py` module (available on the `feature/sloppak-format` branch and its merged descendants)
 - Python 3.10+ with `vgmstream-cli` and `ffmpeg` on `PATH` inside the Slopsmith container (already provided by the standard Slopsmith Docker image)
 - ~2 GB free disk in the persistent `/config` volume for torch + demucs + model weights
+
+## Testing
+
+Tests live in `tests/` and stub the heavy `convert_psarc_to_sloppak` / `split_sloppak_stems` calls so they don't actually shell out to Demucs. The `routes.py` module imports from the host's `lib/`, so the test runner needs a Slopsmith checkout on disk:
+
+```bash
+# Either set SLOPSMITH_ROOT explicitly:
+SLOPSMITH_ROOT=/path/to/slopsmith pytest tests/ -v
+
+# …or place the host as a sibling at ../slopsmith and just run:
+pytest tests/ -v
+```
+
+GitHub Actions runs the suite on every PR (`.github/workflows/test.yml`); it clones byrongamatos/slopsmith next to this repo automatically.
 
 ## Other Plugins
 
