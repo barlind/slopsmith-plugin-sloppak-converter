@@ -31,16 +31,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install -r requirements-test.txt
-
-      - name: Install host runtime deps
-        # routes.py imports from the host's lib/sloppak_convert, which
-        # transitively imports `patcher` (pycryptodome) and `pyyaml`.
-        # Tests stub the heavy convert call but the import chain still
-        # has to succeed. Don't `|| true` — a silent host-deps failure
-        # leaves us with the exact ModuleNotFoundError this step exists
-        # to prevent.
-        working-directory: slopsmith
-        run: pip install pycryptodome pyyaml
+          # requirements-test.txt includes pycryptodome + pyyaml so the host's
+          # lib/sloppak_convert import chain succeeds without a separate step.
 
       - name: Run tests
         working-directory: plugin

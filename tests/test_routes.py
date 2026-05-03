@@ -144,6 +144,40 @@ class _FakeMetaDB:
         return rows, len(rows)
 
 
+class _ConnMetaDB:
+    """Stand-in meta_db that implements the `conn.execute` interface used by
+    `_meta_for` in addition to `query_page`. Supports testing job metadata
+    enrichment without a real SQLite database.
+
+    ``rows`` maps filename → (title, artist, album, duration, tuning_name,
+    arrangements_json_or_None).
+    """
+
+    class _Cursor:
+        def __init__(self, row):
+            self._row = row
+
+        def fetchone(self):
+            return self._row
+
+    def __init__(self, rows: dict | None = None, songs: list[dict] | None = None):
+        self._rows = rows or {}
+        self._songs = songs or []
+        self.conn = self
+
+    def execute(self, sql: str, params):
+        filename = params[0] if params else None
+        return self._Cursor(self._rows.get(filename))
+
+    def query_page(self, **kwargs):
+        fmt = kwargs.get("format_filter", "")
+        favorites_only = kwargs.get("favorites_only", False)
+        rows = [s for s in self._songs
+                if (not fmt or s.get("format", "psarc") == fmt)
+                and (not favorites_only or s.get("favorite"))]
+        return rows, len(rows)
+
+
 # ── Bulk enqueue ─────────────────────────────────────────────────────────────
 
 
@@ -568,3 +602,115 @@ def test_missing_sloppak_invalid_favorites_param(plugin_routes, tmp_path):
                        params={"favorites": "true"})
     # Must not 500 — a non-numeric value is silently treated as False.
     assert r.status_code == 200
+
+
+# ── _meta_for enrichment ──────────────────────────────────────────────────────
+
+
+def test_enqueue_enriches_job_with_metadata(plugin_routes, tmp_path):
+    """When meta_db has a matching row, the job dict must include
+    title/artist/album/duration/tuning_name/arrangements populated from
+    the database rather than empty defaults."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    fn = _seed_psarc(dlc, "artist_song_p.psarc")
+    meta_db = _ConnMetaDB(rows={
+        fn: ("Song Title", "Artist Name", "Best Album", 182.5, "Eb Standard",
+             '["lead", "rhythm"]'),
+    })
+    app = _build_app_with_dlc(plugin_routes, dlc, meta_db=meta_db)
+    client = TestClient(app)
+    with client:
+        r = client.post("/api/plugins/sloppak_converter/enqueue_bulk",
+                        json={"filenames": [fn], "split": False})
+    job_id = r.json()["enqueued"][0]["job_id"]
+    job = plugin_routes._jobs[job_id]
+    assert job["title"] == "Song Title"
+    assert job["artist"] == "Artist Name"
+    assert job["album"] == "Best Album"
+    assert job["duration"] == 182.5
+    assert job["tuning_name"] == "Eb Standard"
+    assert job["arrangements"] == ["lead", "rhythm"]
+
+
+def test_enqueue_enriches_job_empty_when_no_row(plugin_routes, tmp_path):
+    """If the file is not in meta_db the job fields must fall back to
+    empty defaults — the worker must not crash on a missing row."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    fn = _seed_psarc(dlc, "unknown_p.psarc")
+    meta_db = _ConnMetaDB(rows={})  # no entry for fn
+    app = _build_app_with_dlc(plugin_routes, dlc, meta_db=meta_db)
+    client = TestClient(app)
+    with client:
+        r = client.post("/api/plugins/sloppak_converter/enqueue_bulk",
+                        json={"filenames": [fn], "split": False})
+    job_id = r.json()["enqueued"][0]["job_id"]
+    job = plugin_routes._jobs[job_id]
+    assert job["title"] == ""
+    assert job["artist"] == ""
+    assert job["arrangements"] == []
+
+
+def test_enqueue_enriches_job_tolerates_bad_arrangements_json(plugin_routes, tmp_path):
+    """Malformed arrangements JSON must degrade gracefully to an empty
+    list rather than raising an exception that blocks enqueueing."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    fn = _seed_psarc(dlc, "bad_p.psarc")
+    meta_db = _ConnMetaDB(rows={
+        fn: ("T", "A", "", 0, "", "not-valid-json"),
+    })
+    app = _build_app_with_dlc(plugin_routes, dlc, meta_db=meta_db)
+    client = TestClient(app)
+    with client:
+        r = client.post("/api/plugins/sloppak_converter/enqueue_bulk",
+                        json={"filenames": [fn], "split": False})
+    assert r.json()["enqueued"][0]["job_id"] in plugin_routes._jobs
+    job_id = r.json()["enqueued"][0]["job_id"]
+    assert plugin_routes._jobs[job_id]["arrangements"] == []
+
+
+def test_enqueue_enriches_job_tolerates_conn_exception(plugin_routes, tmp_path):
+    """If meta_db.conn.execute raises, `_meta_for` must return an empty
+    dict and the job must still be enqueued with empty metadata fields."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    fn = _seed_psarc(dlc, "err_p.psarc")
+
+    class _BrokenDB:
+        class _BrokenConn:
+            def execute(self, *a, **k):
+                raise RuntimeError("DB failure")
+        conn = _BrokenConn()
+
+        def query_page(self, **kwargs):
+            return [], 0
+
+    app = _build_app_with_dlc(plugin_routes, dlc, meta_db=_BrokenDB())
+    client = TestClient(app)
+    with client:
+        r = client.post("/api/plugins/sloppak_converter/enqueue_bulk",
+                        json={"filenames": [fn], "split": False})
+    data = r.json()
+    assert len(data["enqueued"]) == 1
+    job = plugin_routes._jobs[data["enqueued"][0]["job_id"]]
+    assert job["title"] == ""
+    assert job["artist"] == ""
+
+
+def test_setup_deferred_worker_starts_on_lifespan(plugin_routes, tmp_path):
+    """When setup() is called synchronously (no running event loop) the
+    worker must be started via the deferred startup handler so that jobs
+    are actually drained after the ASGI lifespan fires."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    # Reset module state so setup() is called fresh without a running loop.
+    plugin_routes._worker_task = None
+    app = _build_app_with_dlc(plugin_routes, dlc)
+    # TestClient enters the ASGI lifespan which fires the startup handler.
+    with TestClient(app):
+        assert plugin_routes._worker_task is not None, (
+            "_worker_task must be set after the ASGI startup handler fires"
+        )
+

@@ -291,8 +291,20 @@ def setup(app: FastAPI, context: dict) -> None:
         _loop = asyncio.get_running_loop()
         _worker_task = asyncio.create_task(_worker_loop())
         print("[sloppak_converter] worker started")
-    except RuntimeError as e:
-        print(f"[sloppak_converter] could not start worker (no running loop): {e}")
+    except RuntimeError:
+        # No running event loop at setup time — happens when the plugin is
+        # initialised synchronously (e.g. test fixtures, alternate embeddings).
+        # Register a startup handler so the worker is created as soon as the
+        # ASGI lifespan fires. The guard prevents double-start if the try
+        # branch ran first on a subsequent hot-reload.
+        print("[sloppak_converter] no running loop at setup; worker will start on app startup")
+
+        @app.on_event("startup")
+        async def _start_worker_on_startup():
+            global _worker_task
+            if _worker_task is None or _worker_task.done():
+                _worker_task = asyncio.create_task(_worker_loop())
+                print("[sloppak_converter] worker started (deferred startup)")
 
     async def _enqueue_one(filename: str, split: bool, *, reconvert: bool = False,
                             dlc_root: Path | None = None) -> dict:
