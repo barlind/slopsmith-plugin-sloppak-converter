@@ -253,6 +253,38 @@ def test_enqueue_bulk_not_psarc_skipped(plugin_routes, tmp_path):
     assert data["skipped"] == [{"filename": sp, "reason": "not_psarc"}]
 
 
+def test_enqueue_bulk_rejects_oversize_batch(plugin_routes, tmp_path):
+    """Cap on number of filenames in one bulk request — DoS guard."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    app = _build_app_with_dlc(plugin_routes, dlc)
+    client = TestClient(app)
+    with client:
+        # Use cap+1 so we exercise the boundary; per-name validity doesn't
+        # matter because rejection happens before per-item processing.
+        big = [f"x{i}_p.psarc" for i in range(plugin_routes._MAX_BULK_FILENAMES + 1)]
+        r = client.post("/api/plugins/sloppak_converter/enqueue_bulk",
+                        json={"filenames": big, "split": False})
+    assert r.status_code == 413
+
+
+def test_enqueue_bulk_skips_oversize_filename(plugin_routes, tmp_path):
+    """Per-name length cap — silently skipped (not a hard rejection)
+    so a single bad name in a batch doesn't kill the whole request."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    good = _seed_psarc(dlc, "ok_p.psarc")
+    huge = "x" * (plugin_routes._MAX_FILENAME_LEN + 1) + "_p.psarc"
+    app = _build_app_with_dlc(plugin_routes, dlc)
+    client = TestClient(app)
+    with client:
+        r = client.post("/api/plugins/sloppak_converter/enqueue_bulk",
+                        json={"filenames": [huge, good], "split": False})
+    data = r.json()
+    assert len(data["enqueued"]) == 1
+    assert data["enqueued"][0]["filename"] == good
+
+
 def test_enqueue_bulk_not_found(plugin_routes, tmp_path):
     dlc = tmp_path / "dlc"
     dlc.mkdir()

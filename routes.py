@@ -116,6 +116,12 @@ def _sloppak_already_exists(dlc_root: Path, psarc_filename: str) -> bool:
 
 # ── Module state ──────────────────────────────────────────────────────────────
 
+# Caps for `enqueue_bulk` input — defence against OOM / loop-blocking from
+# pathological client input. 10k is well past any plausible real library;
+# 4096 chars covers every sane filesystem path (FAT/NTFS/ext4/HFS limits).
+_MAX_BULK_FILENAMES = 10000
+_MAX_FILENAME_LEN = 4096
+
 # {job_id: {...}}
 _jobs: dict[str, dict] = {}
 _queue: "asyncio.Queue[str]" = None  # type: ignore[assignment]
@@ -179,6 +185,13 @@ def _make_progress_cb(job_id: str):
         if _loop is None:
             return
         def _apply():
+            # Re-check that the job still exists. `clear_finished` may
+            # have evicted it between the worker thread scheduling this
+            # apply and the loop thread executing it; mutating + broad-
+            # casting an evicted job would resurrect a zombie row in
+            # connected dashboards until the next snapshot.
+            if _jobs.get(job_id) is None:
+                return
             job["progress"] = float(fraction)
             job["stage"] = stage
             job["message"] = message
@@ -338,13 +351,41 @@ def setup(app: FastAPI, context: dict) -> None:
                     _worker_task = asyncio.create_task(_worker_loop())
                     print("[sloppak_converter] worker started (deferred startup)")
 
+    def _validate_and_load_meta_sync(filename: str, dlc_root: Path,
+                                      reconvert: bool) -> dict:
+        """Sync portion of `_enqueue_one`: filename validation, path-
+        traversal checks, disk existence, already-converted gate, and
+        the meta_db lookup. Designed to be called via `asyncio.to_thread`
+        so the loop isn't blocked when bulk-enqueueing thousands of
+        filenames. Returns either `{skipped: True, reason}` or
+        `{meta: dict}` on success."""
+        try:
+            p = Path(filename)
+            if p.is_absolute() or any(part == ".." for part in p.parts):
+                return {"skipped": True, "reason": "not_found"}
+            candidate = (dlc_root / filename).resolve()
+            dlc_resolved = dlc_root.resolve()
+            candidate.relative_to(dlc_resolved)
+        except (ValueError, OSError):
+            return {"skipped": True, "reason": "not_found"}
+        if not candidate.is_file():
+            return {"skipped": True, "reason": "not_found"}
+        if not reconvert and _sloppak_already_exists(dlc_root, filename):
+            return {"skipped": True, "reason": "already_converted"}
+        return {"meta": _meta_for(filename)}
+
     async def _enqueue_one(filename: str, split: bool, *, reconvert: bool = False,
                             dlc_root: Path | None = None) -> dict:
         """Shared enqueue body. Returns either `{ok, filename, job_id}` on
         success or `{skipped, filename, reason}` on skip. Validates filename
         shape, dedupes against in-progress jobs, optionally honors the
         already-converted skip. Bulk + single endpoints both go through this
-        so the rules stay in lockstep."""
+        so the rules stay in lockstep.
+
+        Sync I/O (path resolution, disk existence, sqlite metadata lookup)
+        is offloaded to a worker thread so a 1000-PSARC bulk enqueue
+        doesn't freeze the event loop / WS broadcasts. `_jobs` mutations
+        and the queue.put still happen on the loop thread for safety."""
         if not filename:
             return {"skipped": True, "filename": filename, "reason": "not_found"}
         if not filename.lower().endswith(".psarc"):
@@ -354,26 +395,18 @@ def setup(app: FastAPI, context: dict) -> None:
             dlc_root = get_dlc() if callable(get_dlc) else None
         if dlc_root is None:
             return {"skipped": True, "filename": filename, "reason": "not_found"}
-        # Reject path-traversal attempts. First, reject structurally
-        # suspicious inputs (absolute paths, or any `..` component) so we
-        # don't rely solely on the resolve()-then-relative_to pattern which
-        # can be fooled by in-dlc symlinks. Then also do the resolve check
-        # as defence-in-depth.
-        try:
-            p = Path(filename)
-            if p.is_absolute() or any(part == ".." for part in p.parts):
-                raise ValueError(
-                    "Invalid path: absolute path or parent directory (..) components not allowed"
-                )
-            candidate = (dlc_root / filename).resolve()
-            dlc_resolved = dlc_root.resolve()
-            candidate.relative_to(dlc_resolved)  # raises ValueError if outside
-        except (ValueError, OSError):
-            return {"skipped": True, "filename": filename, "reason": "not_found"}
-        if not candidate.is_file():
-            return {"skipped": True, "filename": filename, "reason": "not_found"}
-        if not reconvert and _sloppak_already_exists(dlc_root, filename):
-            return {"skipped": True, "filename": filename, "reason": "already_converted"}
+
+        validated = await asyncio.to_thread(
+            _validate_and_load_meta_sync, filename, dlc_root, reconvert
+        )
+        if validated.get("skipped"):
+            return {"skipped": True, "filename": filename, "reason": validated["reason"]}
+
+        # Dedup is intentionally read AFTER the off-thread validation so
+        # that two concurrent bulk enqueues for the same filename can't
+        # both pass the dedup check before either inserts. With the GIL
+        # the for-loop + insert is effectively atomic from the loop
+        # thread's perspective.
         for j in _jobs.values():
             if j["filename"] == filename and j["state"] == "queued":
                 return {"skipped": True, "filename": filename, "reason": "already_queued",
@@ -383,7 +416,7 @@ def setup(app: FastAPI, context: dict) -> None:
                         "job_id": j["id"]}
 
         job_id = uuid.uuid4().hex[:8]
-        meta = _meta_for(filename)
+        meta = validated["meta"]
         job = {
             "id": job_id,
             "filename": filename,
@@ -452,12 +485,26 @@ def setup(app: FastAPI, context: dict) -> None:
         filenames = data.get("filenames") or []
         if not isinstance(filenames, list):
             raise HTTPException(status_code=422, detail="filenames must be a list of strings")
+        # Cap the request size to keep a malicious / confused client from
+        # OOMing the server with a single enormous bulk. The plugin is
+        # ultimately bound by the host's library size; 10k jobs is well
+        # past anything a real Rocksmith DLC collection produces.
+        if len(filenames) > _MAX_BULK_FILENAMES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"too many filenames (max {_MAX_BULK_FILENAMES})",
+            )
         # Dedupe within the request itself so a sloppy client doesn't
         # double-enqueue. Order preserved (first occurrence wins).
+        # Per-name length cap mirrors typical filesystem limits and
+        # keeps `Path()`/`.resolve()` from doing pathological work on
+        # adversarial input.
         seen = set()
         unique: list[str] = []
         for f in filenames:
             if not isinstance(f, str):
+                continue
+            if len(f) > _MAX_FILENAME_LEN:
                 continue
             f = f.strip()
             if not f or f in seen:
@@ -484,7 +531,12 @@ def setup(app: FastAPI, context: dict) -> None:
         return {"enqueued": enqueued, "skipped": skipped}
 
     @app.get("/api/plugins/sloppak_converter/jobs")
-    def list_jobs():
+    async def list_jobs():
+        # async so iteration of `_jobs` happens on the event-loop thread —
+        # otherwise Starlette would dispatch us to the threadpool while
+        # async enqueue endpoints mutate `_jobs[job_id] = job` on the loop,
+        # risking `RuntimeError: dictionary changed size during iteration`.
+        # Same rationale as `pause_queue` (commit f4b5035).
         return {
             "jobs": [_public_job(j) for j in _jobs.values()],
             "demucs_available": demucs_available(),
@@ -521,21 +573,26 @@ def setup(app: FastAPI, context: dict) -> None:
         return {"ok": True, "paused": False}
 
     @app.delete("/api/plugins/sloppak_converter/jobs/{job_id}")
-    def cancel_job(job_id: str):
+    async def cancel_job(job_id: str):
+        # async so the read+write on `_jobs[job_id]` happens on the loop
+        # thread — see `list_jobs` / `pause_queue` for the rationale.
         job = _jobs.get(job_id)
         if not job:
             return {"error": "not found"}
         if job["state"] == "queued":
             job["state"] = "cancelled"
-            _schedule_broadcast({"type": "job_update", "job": _public_job(job)})
+            await _broadcast({"type": "job_update", "job": _public_job(job)})
             return {"ok": True}
         return {"error": f"cannot cancel job in state {job['state']}"}
 
     @app.post("/api/plugins/sloppak_converter/cancel_queued")
-    def cancel_queued():
+    async def cancel_queued():
         """Bulk-cancel every job currently in `queued` state. Running jobs
         are intentionally untouched (cooperative cancel of a running
-        Demucs run is out of scope; see issue #107)."""
+        Demucs run is out of scope; see issue #107).
+
+        async so iteration / mutation of `_jobs` happens on the loop
+        thread — see `list_jobs` for rationale."""
         n = 0
         for job in _jobs.values():
             if job["state"] == "queued":
@@ -544,7 +601,7 @@ def setup(app: FastAPI, context: dict) -> None:
         if n:
             # Send one snapshot instead of a per-job broadcast to avoid a
             # burst of hundreds of events when cancelling a large queue.
-            _schedule_broadcast({
+            await _broadcast({
                 "type": "snapshot",
                 "jobs": [_public_job(j) for j in _jobs.values()],
                 "demucs_available": demucs_available(),
@@ -597,18 +654,21 @@ def setup(app: FastAPI, context: dict) -> None:
         return {"enqueued": enqueued, "skipped": skipped}
 
     @app.post("/api/plugins/sloppak_converter/clear_finished")
-    def clear_finished():
+    async def clear_finished():
         """Evict `done | error | cancelled` jobs from `_jobs` so the
         dashboard doesn't grow unbounded across long-running sessions.
         `queued` and `running` are preserved. Broadcasts a fresh
         `snapshot` event so connected dashboards see the cleared state
-        immediately without needing to reconnect or refetch."""
+        immediately without needing to reconnect or refetch.
+
+        async so the iteration + popping happens on the loop thread —
+        see `list_jobs` for rationale."""
         cleared = 0
         for job_id in list(_jobs.keys()):
             if _jobs[job_id]["state"] in ("done", "error", "cancelled"):
                 _jobs.pop(job_id, None)
                 cleared += 1
-        _schedule_broadcast({
+        await _broadcast({
             "type": "snapshot",
             "jobs": [_public_job(j) for j in _jobs.values()],
             "demucs_available": demucs_available(),
