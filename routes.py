@@ -599,9 +599,9 @@ def setup(app: FastAPI, context: dict) -> None:
                 return int(v)
             return None
 
-        # Query all PSARCs matching the user's filters. We page in 500-
-        # row batches to stay under the per-call clamp; full library
-        # iteration is fine for this use case (one click).
+        # Query all PSARCs matching the user's filters. We page in 100-
+        # row batches (the per-call clamp imposed by query_page); full
+        # library iteration is fine for this use case (one click).
         psarc_files: list[str] = []
         page = 0
         size = 100  # `query_page` clamps at 100

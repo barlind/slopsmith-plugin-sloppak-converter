@@ -209,13 +209,12 @@
                 background: rgba(160, 120, 255, 0.08);
             }
             #sloppak-bulk-bar {
-                position: sticky; top: 64px; z-index: 50;
+                position: fixed; top: 0; left: 0; right: 0; z-index: 200;
                 background: linear-gradient(180deg, rgba(13,13,24,0.97), rgba(13,13,24,0.92));
                 border-bottom: 1px solid rgba(160, 120, 255, 0.25);
                 padding: 12px 16px;
                 display: none;
                 gap: 8px; flex-wrap: wrap; align-items: center;
-                margin: 0 0 16px 0;
             }
             body.sloppak-bulk-mode #sloppak-bulk-bar { display: flex; }
             #sloppak-bulk-bar .sb-btn {
@@ -371,11 +370,9 @@
     function injectBulkBar() {
         if (document.getElementById('sloppak-bulk-bar')) return;
         ensureBulkStyles();
-        // Mount at the top of `#library-section` so it sticks below
-        // the navbar when the user scrolls. Same pattern works on the
-        // Favorites screen — fall back to body if neither container
-        // is in the DOM yet (early init race).
-        const lib = document.getElementById('library-section') || document.body;
+        // Mount directly on body as a position:fixed overlay so it is
+        // visible on every screen (Library, Favorites, etc.) without
+        // needing to track which section container is currently active.
         const bar = document.createElement('div');
         bar.id = 'sloppak-bulk-bar';
         bar.innerHTML = `
@@ -391,7 +388,7 @@
             <button type="button" class="sb-btn-link" data-action="clear">Clear selection</button>
             <button type="button" class="sb-btn-link" data-action="exit">Exit</button>
         `;
-        lib.insertBefore(bar, lib.firstChild);
+        document.body.appendChild(bar);
         bar.addEventListener('click', (ev) => {
             const btn = ev.target.closest('[data-action]');
             if (!btn) return;
@@ -528,12 +525,18 @@
         // Soft toast via the existing progress panel container —
         // floating bottom-right anyway. Falls back to console if the
         // panel isn't ready yet.
+        // Only force the panel visible when there are actually new jobs;
+        // if everything was skipped we append the banner without
+        // overriding the user's dismiss intent.
         try {
             const p = ensurePanel();
             const banner = document.createElement('div');
             banner.style.cssText = 'color:#a78bfa; font-weight:500; padding:6px 0;';
             banner.textContent = msg;
-            p.style.display = 'block';
+            if (ok > 0) {
+                panelDismissed = false;
+                p.style.display = 'block';
+            }
             p.appendChild(banner);
             setTimeout(() => banner.remove(), 4000);
         } catch (_) { console.info('[sloppak_converter]', msg); }
