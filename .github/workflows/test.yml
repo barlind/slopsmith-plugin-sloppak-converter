@@ -1,0 +1,47 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout plugin
+        uses: actions/checkout@v4
+        with:
+          path: plugin
+
+      - name: Checkout Slopsmith host (lib/ needed for routes.py imports)
+        uses: actions/checkout@v4
+        with:
+          repository: byrongamatos/slopsmith
+          path: slopsmith
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install plugin runtime + test deps
+        working-directory: plugin
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install -r requirements-test.txt
+
+      - name: Install host runtime deps (needed by lib/sloppak_convert)
+        working-directory: slopsmith
+        run: |
+          # Best-effort: the plugin's tests stub the heavy convert calls
+          # and don't actually invoke Demucs / pydub, so missing optional
+          # deps shouldn't fail the suite.
+          pip install -r requirements.txt || true
+
+      - name: Run tests
+        working-directory: plugin
+        env:
+          SLOPSMITH_ROOT: ${{ github.workspace }}/slopsmith
+        run: pytest tests/ -v

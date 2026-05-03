@@ -1,0 +1,370 @@
+"""Tests for the bulk + queue-management endpoints added in v0.3.0
+(slopsmith#107).
+
+Bypasses the real conversion pipeline by stubbing the heavy
+`_run_job_sync` so jobs progress through their state machine without
+spawning Demucs / extracting PSARCs.
+
+The plugin's `routes.py` imports from the Slopsmith host's `lib/`
+(e.g. `sloppak_convert`). Tests therefore need the host on
+`sys.path` — they look for it via the `SLOPSMITH_ROOT` env var first,
+then fall back to a `../slopsmith` sibling checkout. CI clones the
+host alongside this repo and sets `SLOPSMITH_ROOT` accordingly.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib
+import os
+import sys
+from pathlib import Path
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+
+# ── Slopsmith host discovery ─────────────────────────────────────────────────
+# routes.py imports from the host's `lib/`. We resolve the host once at
+# module import time so individual tests stay focused on plugin behavior.
+
+_PLUGIN_DIR = Path(__file__).resolve().parents[1]
+
+
+def _find_slopsmith_root() -> Path:
+    env = os.environ.get("SLOPSMITH_ROOT")
+    if env:
+        p = Path(env).resolve()
+        if (p / "lib" / "sloppak_convert.py").exists():
+            return p
+        raise RuntimeError(
+            f"SLOPSMITH_ROOT={p} does not look like a Slopsmith checkout "
+            f"(missing lib/sloppak_convert.py)."
+        )
+    # Sibling fallback for local dev: assume `../slopsmith/lib` exists.
+    sibling = _PLUGIN_DIR.parent / "slopsmith"
+    if (sibling / "lib" / "sloppak_convert.py").exists():
+        return sibling
+    raise RuntimeError(
+        "Could not locate a Slopsmith host checkout. Set SLOPSMITH_ROOT to "
+        "the repo root, or place a clone at ../slopsmith next to this plugin."
+    )
+
+
+_SLOPSMITH_ROOT = _find_slopsmith_root()
+_HOST_LIB = _SLOPSMITH_ROOT / "lib"
+if str(_HOST_LIB) not in sys.path:
+    sys.path.insert(0, str(_HOST_LIB))
+
+
+# ── Fixtures ─────────────────────────────────────────────────────────────────
+
+
+@pytest.fixture()
+def plugin_routes(monkeypatch):
+    """Re-import `routes` so module-level state (`_jobs`, `_queue`) is
+    fresh for each test. Stubs the `convert_psarc_to_sloppak` and
+    `split_sloppak_stems` calls inside the plugin so tests don't run
+    the real pipeline."""
+    sys.path.insert(0, str(_PLUGIN_DIR))
+    if "routes" in sys.modules:
+        del sys.modules["routes"]
+    import routes
+    importlib.reload(routes)
+
+    def _noop(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(routes, "convert_psarc_to_sloppak", _noop)
+    monkeypatch.setattr(routes, "split_sloppak_stems", _noop)
+    monkeypatch.setattr(routes, "demucs_available", lambda: True)
+
+    # Replace the worker loop with a no-op so jobs sit in `queued`
+    # state for tests to inspect without racing against background
+    # execution. Tests that want to verify state transitions mutate
+    # `_jobs[id]["state"]` directly.
+    async def _quiet_worker():
+        while True:
+            await asyncio.sleep(3600)
+    monkeypatch.setattr(routes, "_worker_loop", _quiet_worker)
+    yield routes
+
+
+def _build_app_with_dlc(routes_mod, dlc_dir: Path, *, meta_db=None):
+    """Build a FastAPI app with the plugin mounted and a context that
+    points at a real (test-controlled) DLC directory. `meta_db` only
+    needs to expose the `query_page` method that `missing_sloppak`
+    calls."""
+    app = FastAPI()
+    context = {
+        "get_dlc_dir": lambda: dlc_dir,
+        "meta_db": meta_db,
+        "config_dir": dlc_dir,
+    }
+    routes_mod.setup(app, context)
+    return app
+
+
+def _seed_psarc(dlc: Path, name: str) -> str:
+    """Drop an empty file with .psarc extension so the existence check
+    in `_enqueue_one` passes. The conversion is stubbed so the file
+    contents don't matter."""
+    p = dlc / name
+    p.write_bytes(b"\x00")
+    return name
+
+
+def _seed_sloppak(dlc: Path, psarc_name: str) -> Path:
+    """Pre-create a sloppak at the canonical path the plugin would
+    write to, so `_sloppak_already_exists` returns True for the
+    matching PSARC."""
+    out_dir = dlc / "sloppak"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    from routes import _stem_for_psarc
+    out = out_dir / f"{_stem_for_psarc(psarc_name)}.sloppak"
+    out.write_bytes(b"\x00")
+    return out
+
+
+class _FakeMetaDB:
+    """Minimal stand-in for `MetadataDB.query_page` — returns a
+    canned set of song dicts so `missing_sloppak` can iterate them
+    without standing up a real SQLite database."""
+
+    def __init__(self, songs: list[dict]):
+        self.songs = songs
+
+    def query_page(self, **kwargs):
+        fmt = kwargs.get("format_filter", "")
+        favorites_only = kwargs.get("favorites_only", False)
+        rows = [s for s in self.songs
+                if (not fmt or s.get("format", "psarc") == fmt)
+                and (not favorites_only or s.get("favorite"))]
+        return rows, len(rows)
+
+
+# ── Bulk enqueue ─────────────────────────────────────────────────────────────
+
+
+def test_enqueue_bulk_happy_path(plugin_routes, tmp_path):
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    files = [_seed_psarc(dlc, f"song{i}_p.psarc") for i in range(3)]
+    app = _build_app_with_dlc(plugin_routes, dlc)
+    client = TestClient(app)
+    with client:
+        r = client.post("/api/plugins/sloppak_converter/enqueue_bulk",
+                        json={"filenames": files, "split": False})
+    data = r.json()
+    assert len(data["enqueued"]) == 3
+    assert data["skipped"] == []
+
+
+def test_enqueue_bulk_dedup_within_request(plugin_routes, tmp_path):
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    fn = _seed_psarc(dlc, "a_p.psarc")
+    app = _build_app_with_dlc(plugin_routes, dlc)
+    client = TestClient(app)
+    with client:
+        r = client.post("/api/plugins/sloppak_converter/enqueue_bulk",
+                        json={"filenames": [fn, fn, fn], "split": False})
+    data = r.json()
+    assert len(data["enqueued"]) == 1
+
+
+def test_enqueue_bulk_skips_existing_sloppak(plugin_routes, tmp_path):
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    fn = _seed_psarc(dlc, "song_p.psarc")
+    _seed_sloppak(dlc, fn)
+    app = _build_app_with_dlc(plugin_routes, dlc)
+    client = TestClient(app)
+    with client:
+        r = client.post("/api/plugins/sloppak_converter/enqueue_bulk",
+                        json={"filenames": [fn], "split": False})
+    data = r.json()
+    assert data["enqueued"] == []
+    assert len(data["skipped"]) == 1
+    assert data["skipped"][0]["reason"] == "already_converted"
+
+
+def test_enqueue_bulk_reconvert_overrides_skip(plugin_routes, tmp_path):
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    fn = _seed_psarc(dlc, "song_p.psarc")
+    _seed_sloppak(dlc, fn)
+    app = _build_app_with_dlc(plugin_routes, dlc)
+    client = TestClient(app)
+    with client:
+        r = client.post("/api/plugins/sloppak_converter/enqueue_bulk",
+                        json={"filenames": [fn], "split": False, "reconvert": True})
+    data = r.json()
+    assert len(data["enqueued"]) == 1
+    assert data["skipped"] == []
+
+
+def test_enqueue_bulk_not_psarc_skipped(plugin_routes, tmp_path):
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    sp = "song.sloppak"
+    (dlc / sp).write_bytes(b"\x00")
+    app = _build_app_with_dlc(plugin_routes, dlc)
+    client = TestClient(app)
+    with client:
+        r = client.post("/api/plugins/sloppak_converter/enqueue_bulk",
+                        json={"filenames": [sp], "split": False})
+    data = r.json()
+    assert data["skipped"] == [{"filename": sp, "reason": "not_psarc"}]
+
+
+def test_enqueue_bulk_not_found(plugin_routes, tmp_path):
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    app = _build_app_with_dlc(plugin_routes, dlc)
+    client = TestClient(app)
+    with client:
+        r = client.post("/api/plugins/sloppak_converter/enqueue_bulk",
+                        json={"filenames": ["does_not_exist_p.psarc"], "split": False})
+    data = r.json()
+    assert data["skipped"][0]["reason"] == "not_found"
+
+
+# ── Single-enqueue back-compat ───────────────────────────────────────────────
+
+
+def test_single_enqueue_still_returns_legacy_shape(plugin_routes, tmp_path):
+    """The pre-existing per-card buttons in screen.js depend on the
+    `{ok, job_id}` / `{error, ...}` response shape — make sure
+    routing through `_enqueue_one` preserves it."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    fn = _seed_psarc(dlc, "song_p.psarc")
+    app = _build_app_with_dlc(plugin_routes, dlc)
+    client = TestClient(app)
+    with client:
+        r = client.post("/api/plugins/sloppak_converter/enqueue",
+                        json={"filename": fn, "split": False})
+    data = r.json()
+    assert data.get("ok") is True
+    assert "job_id" in data
+
+
+def test_single_enqueue_legacy_error_shape_for_missing_file(plugin_routes, tmp_path):
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    app = _build_app_with_dlc(plugin_routes, dlc)
+    client = TestClient(app)
+    with client:
+        r = client.post("/api/plugins/sloppak_converter/enqueue",
+                        json={"filename": "missing_p.psarc", "split": False})
+    data = r.json()
+    assert "error" in data
+
+
+# ── Cancel-all-queued ────────────────────────────────────────────────────────
+
+
+def test_cancel_queued_marks_all_cancelled(plugin_routes, tmp_path):
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    files = [_seed_psarc(dlc, f"s{i}_p.psarc") for i in range(3)]
+    app = _build_app_with_dlc(plugin_routes, dlc)
+    client = TestClient(app)
+    with client:
+        client.post("/api/plugins/sloppak_converter/enqueue_bulk",
+                    json={"filenames": files, "split": False})
+        for j in plugin_routes._jobs.values():
+            j["state"] = "queued"
+        r = client.post("/api/plugins/sloppak_converter/cancel_queued")
+    assert r.json()["cancelled"] == 3
+    assert all(j["state"] == "cancelled" for j in plugin_routes._jobs.values())
+
+
+# ── Retry-failed ─────────────────────────────────────────────────────────────
+
+
+def test_retry_failed_creates_new_job_id(plugin_routes, tmp_path):
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    fn = _seed_psarc(dlc, "fail_p.psarc")
+    app = _build_app_with_dlc(plugin_routes, dlc)
+    client = TestClient(app)
+    with client:
+        client.post("/api/plugins/sloppak_converter/enqueue_bulk",
+                    json={"filenames": [fn], "split": False})
+        original_id = next(iter(plugin_routes._jobs))
+        plugin_routes._jobs[original_id]["state"] = "error"
+        r = client.post("/api/plugins/sloppak_converter/retry_failed")
+    data = r.json()
+    assert len(data["enqueued"]) == 1
+    new_id = data["enqueued"][0]["job_id"]
+    assert new_id != original_id
+    assert original_id in plugin_routes._jobs
+    assert plugin_routes._jobs[original_id]["state"] == "error"
+
+
+# ── Clear-finished ───────────────────────────────────────────────────────────
+
+
+def test_clear_finished_removes_terminal_states_only(plugin_routes, tmp_path):
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    files = [_seed_psarc(dlc, f"s{i}_p.psarc") for i in range(4)]
+    app = _build_app_with_dlc(plugin_routes, dlc)
+    client = TestClient(app)
+    with client:
+        client.post("/api/plugins/sloppak_converter/enqueue_bulk",
+                    json={"filenames": files, "split": False})
+        states = ["queued", "running", "done", "error"]
+        for job, state in zip(plugin_routes._jobs.values(), states):
+            job["state"] = state
+        r = client.post("/api/plugins/sloppak_converter/clear_finished")
+    data = r.json()
+    assert data["cleared"] == 2  # done + error
+    remaining_states = {j["state"] for j in plugin_routes._jobs.values()}
+    assert remaining_states <= {"queued", "running"}
+
+
+# ── missing_sloppak ──────────────────────────────────────────────────────────
+
+
+def test_missing_sloppak_returns_only_unpaired_psarcs(plugin_routes, tmp_path):
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    paired = _seed_psarc(dlc, "paired_p.psarc")
+    _seed_sloppak(dlc, paired)
+    unpaired1 = _seed_psarc(dlc, "alone1_p.psarc")
+    unpaired2 = _seed_psarc(dlc, "alone2_p.psarc")
+    fake_db = _FakeMetaDB([
+        {"filename": paired, "format": "psarc"},
+        {"filename": unpaired1, "format": "psarc"},
+        {"filename": unpaired2, "format": "psarc"},
+    ])
+    app = _build_app_with_dlc(plugin_routes, dlc, meta_db=fake_db)
+    client = TestClient(app)
+    with client:
+        r = client.get("/api/plugins/sloppak_converter/missing_sloppak")
+    data = r.json()
+    assert set(data["filenames"]) == {unpaired1, unpaired2}
+    assert data["count"] == 2
+
+
+def test_missing_sloppak_honors_favorites_filter(plugin_routes, tmp_path):
+    """`?favorites=1` passthrough: only favorited PSARCs lacking
+    sloppaks should come back."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    fav = _seed_psarc(dlc, "fav_p.psarc")
+    other = _seed_psarc(dlc, "other_p.psarc")
+    fake_db = _FakeMetaDB([
+        {"filename": fav, "format": "psarc", "favorite": True},
+        {"filename": other, "format": "psarc", "favorite": False},
+    ])
+    app = _build_app_with_dlc(plugin_routes, dlc, meta_db=fake_db)
+    client = TestClient(app)
+    with client:
+        r = client.get("/api/plugins/sloppak_converter/missing_sloppak?favorites=1")
+    data = r.json()
+    assert data["filenames"] == [fav]
