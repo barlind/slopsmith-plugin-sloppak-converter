@@ -1,7 +1,7 @@
 {
   "id": "sloppak_converter",
   "name": "Sloppak Converter",
-  "version": "0.3.0",
+  "version": "1.0.0",
   "private": false,
   "routes": "routes.py",
   "script": "screen.js",
