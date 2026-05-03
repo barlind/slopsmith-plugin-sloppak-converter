@@ -308,7 +308,25 @@ def setup(app: FastAPI, context: dict) -> None:
         if dlc_root is None:
             get_dlc = _context.get("get_dlc_dir")
             dlc_root = get_dlc() if callable(get_dlc) else None
-        if dlc_root is None or not (dlc_root / filename).exists():
+        if dlc_root is None:
+            return {"skipped": True, "filename": filename, "reason": "not_found"}
+        # Reject path-traversal attempts. First, reject structurally
+        # suspicious inputs (absolute paths, or any `..` component) so we
+        # don't rely solely on the resolve()-then-relative_to pattern which
+        # can be fooled by in-dlc symlinks. Then also do the resolve check
+        # as defence-in-depth.
+        try:
+            p = Path(filename)
+            if p.is_absolute() or any(part == ".." for part in p.parts):
+                raise ValueError(
+                    "Invalid path: absolute path or parent directory (..) components not allowed"
+                )
+            candidate = (dlc_root / filename).resolve()
+            dlc_resolved = dlc_root.resolve()
+            candidate.relative_to(dlc_resolved)  # raises ValueError if outside
+        except (ValueError, OSError):
+            return {"skipped": True, "filename": filename, "reason": "not_found"}
+        if not candidate.exists():
             return {"skipped": True, "filename": filename, "reason": "not_found"}
         if not reconvert and _sloppak_already_exists(dlc_root, filename):
             return {"skipped": True, "filename": filename, "reason": "already_converted"}
@@ -483,12 +501,23 @@ def setup(app: FastAPI, context: dict) -> None:
         `enqueued` / `skipped` shape as `/enqueue_bulk` for symmetry."""
         # Snapshot first — we'll mutate `_jobs` as we go and don't want
         # to iterate a changing dict.
-        failed_jobs: list[tuple[str, bool]] = []
-        seen = set()
-        for job in list(_jobs.values()):
-            if job["state"] == "error" and job["filename"] not in seen:
-                seen.add(job["filename"])
-                failed_jobs.append((job["filename"], job.get("split", False)))
+        # For each filename, pick the *most recent* failed job so that
+        # retrying reflects the latest attempt's settings rather than the
+        # oldest one still in the list.
+        latest: dict[str, dict] = {}
+        for job in _jobs.values():
+            if job["state"] == "error":
+                fn = job["filename"]
+                job_ts = job.get("created_at") or 0
+                if fn not in latest:
+                    latest[fn] = job
+                else:
+                    latest_ts = latest[fn].get("created_at") or 0
+                    if job_ts > latest_ts:
+                        latest[fn] = job
+        failed_jobs: list[tuple[str, bool]] = [
+            (j["filename"], j.get("split", False)) for j in latest.values()
+        ]
         get_dlc = _context.get("get_dlc_dir")
         dlc_root: Path | None = get_dlc() if callable(get_dlc) else None
         enqueued: list[dict] = []

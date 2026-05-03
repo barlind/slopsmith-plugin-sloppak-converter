@@ -471,8 +471,10 @@
         const q = (document.getElementById('lib-filter') || {}).value || '';
         const sort = (document.getElementById('lib-sort') || {}).value || '';
         const format = (document.getElementById('lib-format') || {}).value || '';
+        const direction = (document.getElementById('lib-direction') || {}).value || '';
         if (q.trim()) params.set('q', q.trim());
         if (sort) params.set('sort', sort);
+        if (direction) params.set('direction', direction);
         if (format) params.set('format', format);
         // Filter-drawer state lives in core's `_libFilters`. Forward it
         // verbatim if the helper is available.

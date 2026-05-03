@@ -368,3 +368,130 @@ def test_missing_sloppak_honors_favorites_filter(plugin_routes, tmp_path):
         r = client.get("/api/plugins/sloppak_converter/missing_sloppak?favorites=1")
     data = r.json()
     assert data["filenames"] == [fav]
+
+
+def test_missing_sloppak_sloppak_format_returns_empty(plugin_routes, tmp_path):
+    """When format=sloppak is specified, only sloppak files are visible,
+    so PSARC files should not be returned as missing conversions."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    fn = _seed_psarc(dlc, "song_p.psarc")
+    fake_db = _FakeMetaDB([{"filename": fn, "format": "psarc"}])
+    app = _build_app_with_dlc(plugin_routes, dlc, meta_db=fake_db)
+    client = TestClient(app)
+    with client:
+        r = client.get("/api/plugins/sloppak_converter/missing_sloppak?format=sloppak")
+    data = r.json()
+    assert data["filenames"] == []
+    assert data["count"] == 0
+
+
+# ── Path traversal guard ──────────────────────────────────────────────────────
+
+
+def test_enqueue_bulk_path_traversal_rejected(plugin_routes, tmp_path):
+    """A filename like `../outside.psarc` that resolves outside `dlc_root`
+    must be rejected as `not_found` regardless of whether the target file
+    exists on disk."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    # Create a real PSARC outside the DLC directory so the existence check
+    # would pass if the path were not sanitised.
+    outside = tmp_path / "outside_p.psarc"
+    outside.write_bytes(b"\x00")
+    app = _build_app_with_dlc(plugin_routes, dlc)
+    client = TestClient(app)
+    with client:
+        r = client.post("/api/plugins/sloppak_converter/enqueue_bulk",
+                        json={"filenames": ["../outside_p.psarc"], "split": False})
+    data = r.json()
+    assert data["skipped"][0]["reason"] == "not_found"
+
+
+# ── Pause / Resume ────────────────────────────────────────────────────────────
+
+
+def test_pause_returns_paused_state(plugin_routes, tmp_path):
+    """POST /pause should report paused=True and the internal event
+    should be cleared (not set)."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    app = _build_app_with_dlc(plugin_routes, dlc)
+    client = TestClient(app)
+    with client:
+        r = client.post("/api/plugins/sloppak_converter/pause")
+    data = r.json()
+    assert data.get("paused") is True
+    # The resume event must be cleared so the worker gate blocks.
+    assert not plugin_routes._resume_event.is_set()
+
+
+def test_resume_after_pause_restores_running_state(plugin_routes, tmp_path):
+    """POST /resume after a /pause should set the event again."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    app = _build_app_with_dlc(plugin_routes, dlc)
+    client = TestClient(app)
+    with client:
+        client.post("/api/plugins/sloppak_converter/pause")
+        assert not plugin_routes._resume_event.is_set()
+        r = client.post("/api/plugins/sloppak_converter/resume")
+    data = r.json()
+    assert data.get("paused") is False
+    assert plugin_routes._resume_event.is_set()
+
+
+def test_paused_queue_stays_queued(plugin_routes, tmp_path):
+    """Jobs enqueued while paused must remain in `queued` state (the
+    quiet-worker stub is already in place; this test verifies the
+    pause API doesn't break enqueueing itself)."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    fn = _seed_psarc(dlc, "song_p.psarc")
+    app = _build_app_with_dlc(plugin_routes, dlc)
+    client = TestClient(app)
+    with client:
+        client.post("/api/plugins/sloppak_converter/pause")
+        r = client.post("/api/plugins/sloppak_converter/enqueue_bulk",
+                        json={"filenames": [fn], "split": False})
+    data = r.json()
+    assert len(data["enqueued"]) == 1
+    job_id = data["enqueued"][0]["job_id"]
+    # The job was accepted but should still be in queued state (worker
+    # is paused and the test stub never processes it).
+    assert plugin_routes._jobs[job_id]["state"] == "queued"
+
+
+def test_retry_failed_uses_most_recent_settings(plugin_routes, tmp_path):
+    """When a file has been failed twice with different `split` values,
+    `retry_failed` must use the settings from the most recent failure."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    fn = _seed_psarc(dlc, "song_p.psarc")
+    app = _build_app_with_dlc(plugin_routes, dlc)
+    client = TestClient(app)
+    with client:
+        # First (older) failure: split=True
+        client.post("/api/plugins/sloppak_converter/enqueue_bulk",
+                    json={"filenames": [fn], "split": True})
+        first_id = next(iter(plugin_routes._jobs))
+        plugin_routes._jobs[first_id]["state"] = "error"
+        plugin_routes._jobs[first_id]["created_at"] = 1000
+
+        # Second (newer) failure: split=False
+        client.post("/api/plugins/sloppak_converter/enqueue_bulk",
+                    json={"filenames": [fn], "split": False, "reconvert": True})
+        remaining_ids = set(plugin_routes._jobs.keys()) - {first_id}
+        assert len(remaining_ids) == 1, (
+            f"Expected exactly one new job after second enqueue, found {len(remaining_ids)}"
+        )
+        second_id = remaining_ids.pop()
+        plugin_routes._jobs[second_id]["state"] = "error"
+        plugin_routes._jobs[second_id]["created_at"] = 2000
+
+        r = client.post("/api/plugins/sloppak_converter/retry_failed")
+    data = r.json()
+    assert len(data["enqueued"]) == 1
+    new_id = data["enqueued"][0]["job_id"]
+    # The retry job must carry the most recent settings (split=False).
+    assert plugin_routes._jobs[new_id]["split"] is False
