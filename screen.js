@@ -867,7 +867,7 @@
             const cls = active
                 ? 'bg-accent text-white'
                 : 'bg-dark-700 text-gray-400 hover:text-white';
-            return `<button type="button" data-conv-filter="${s}" class="px-3 py-1 rounded text-xs transition ${cls}">${s} <span class="opacity-60">${counts[s] || 0}</span></button>`;
+            return `<button type="button" data-conv-filter="${s}" aria-pressed="${active}" class="px-3 py-1 rounded text-xs transition ${cls}">${s} <span class="opacity-60">${counts[s] || 0}</span></button>`;
         }).join('');
     }
 
@@ -973,7 +973,7 @@
                     ${action}
                 </div>
                 ${j.state === 'running' ? `
-                    <div class="h-1 mt-2 bg-dark-800 rounded-full overflow-hidden">
+                    <div class="h-1 mt-2 bg-dark-800 rounded-full overflow-hidden" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100" aria-label="Conversion progress">
                         <div class="h-full bg-gradient-to-r from-purple-500 to-purple-300" style="width: ${pct}%; transition: width 0.2s;"></div>
                     </div>` : ''}
             </div>

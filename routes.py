@@ -27,7 +27,7 @@ import traceback
 import uuid
 from pathlib import Path
 
-from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 
 # lib/ is already on sys.path via server.py, but be defensive for reload cases.
 _LIB = Path(__file__).resolve().parents[2] / "lib"
@@ -451,7 +451,7 @@ def setup(app: FastAPI, context: dict) -> None:
         """
         filenames = data.get("filenames") or []
         if not isinstance(filenames, list):
-            return {"error": "filenames must be a list of strings"}
+            raise HTTPException(status_code=422, detail="filenames must be a list of strings")
         # Dedupe within the request itself so a sloppy client doesn't
         # double-enqueue. Order preserved (first occurrence wins).
         seen = set()
