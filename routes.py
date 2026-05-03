@@ -289,8 +289,11 @@ def setup(app: FastAPI, context: dict) -> None:
     # startup has already completed by the time plugins are loaded.
     try:
         _loop = asyncio.get_running_loop()
-        _worker_task = asyncio.create_task(_worker_loop())
-        print("[sloppak_converter] worker started")
+        if _worker_task is None or _worker_task.done():
+            _worker_task = asyncio.create_task(_worker_loop())
+            print("[sloppak_converter] worker started")
+        else:
+            print("[sloppak_converter] worker already running; skipping duplicate start")
     except RuntimeError:
         # No running event loop at setup time — happens when the plugin is
         # initialised synchronously (e.g. test fixtures, alternate embeddings).
@@ -301,7 +304,9 @@ def setup(app: FastAPI, context: dict) -> None:
 
         @app.on_event("startup")
         async def _start_worker_on_startup():
-            global _worker_task
+            global _worker_task, _loop
+            # Capture the event loop so _schedule_broadcast works after startup.
+            _loop = asyncio.get_event_loop()
             if _worker_task is None or _worker_task.done():
                 if _worker_task is not None and _worker_task.done():
                     print("[sloppak_converter] previous worker task finished; restarting")
@@ -502,8 +507,16 @@ def setup(app: FastAPI, context: dict) -> None:
         for job in _jobs.values():
             if job["state"] == "queued":
                 job["state"] = "cancelled"
-                _schedule_broadcast({"type": "job_update", "job": _public_job(job)})
                 n += 1
+        if n:
+            # Send one snapshot instead of a per-job broadcast to avoid a
+            # burst of hundreds of events when cancelling a large queue.
+            _schedule_broadcast({
+                "type": "snapshot",
+                "jobs": [_public_job(j) for j in _jobs.values()],
+                "demucs_available": demucs_available(),
+                "paused": _resume_event is not None and not _resume_event.is_set(),
+            })
         return {"cancelled": n}
 
     @app.post("/api/plugins/sloppak_converter/retry_failed")

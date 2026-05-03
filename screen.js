@@ -678,6 +678,7 @@
                               title="Open the full Conversions queue"
                               style="color:#a78bfa;text-decoration:underline;font-size:11px;">Open queue →</a>
                            <button type="button" data-sloppak-panel-dismiss="1"
+                                   aria-label="Dismiss queue panel"
                                    title="Dismiss (open Conversions tab to view full queue)"
                                    style="background:transparent;border:none;color:#6b7280;cursor:pointer;font-size:16px;line-height:1;padding:0 4px;">×</button>
                        </span>
