@@ -495,3 +495,76 @@ def test_retry_failed_uses_most_recent_settings(plugin_routes, tmp_path):
     new_id = data["enqueued"][0]["job_id"]
     # The retry job must carry the most recent settings (split=False).
     assert plugin_routes._jobs[new_id]["split"] is False
+
+
+# ── Worker startup ─────────────────────────────────────────────────────────────
+
+
+def test_setup_starts_worker_in_running_loop(plugin_routes, tmp_path):
+    """setup() must schedule _worker_task when called from within a running
+    event loop — the production path where the plugin loader marshals
+    setup() onto the event-loop thread via server.py:_route_setup_on_main.
+
+    The existing suite calls setup() *before* entering TestClient, so
+    ``asyncio.get_running_loop()`` raises RuntimeError and the worker is
+    never started there. This test covers the success branch explicitly.
+    """
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+
+    async def _run():
+        app = FastAPI()
+        context = {
+            "get_dlc_dir": lambda: dlc,
+            "config_dir": dlc,
+        }
+        plugin_routes.setup(app, context)
+        task = plugin_routes._worker_task
+        assert task is not None, (
+            "_worker_task must be set after setup() inside a running event loop"
+        )
+        # Yield to the event loop so the coroutine has a chance to start.
+        await asyncio.sleep(0)
+        assert not task.done(), "worker task must not have exited immediately after setup()"
+        # Clean up: cancel the quiet-worker task created by setup().
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(_run())
+
+
+def test_enqueue_bulk_directory_rejected(plugin_routes, tmp_path):
+    """A directory named *.psarc inside the DLC tree must be rejected by
+    _enqueue_one — only regular files are valid inputs."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    # Create a directory with a .psarc name (not a regular file).
+    dir_psarc = dlc / "notafile_p.psarc"
+    dir_psarc.mkdir()
+    app = _build_app_with_dlc(plugin_routes, dlc)
+    client = TestClient(app)
+    with client:
+        r = client.post("/api/plugins/sloppak_converter/enqueue_bulk",
+                        json={"filenames": ["notafile_p.psarc"], "split": False})
+    data = r.json()
+    assert data["enqueued"] == []
+    assert len(data["skipped"]) == 1
+    assert data["skipped"][0]["reason"] == "not_found"
+
+
+def test_missing_sloppak_invalid_favorites_param(plugin_routes, tmp_path):
+    """A non-numeric `favorites` query param (e.g. favorites=true) must
+    not crash the endpoint with a 500 — it should be treated as falsy."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    db = _FakeMetaDB([{"filename": "song_p.psarc", "format": "psarc"}])
+    app = _build_app_with_dlc(plugin_routes, dlc, meta_db=db)
+    client = TestClient(app)
+    with client:
+        r = client.get("/api/plugins/sloppak_converter/missing_sloppak",
+                       params={"favorites": "true"})
+    # Must not 500 — a non-numeric value is silently treated as False.
+    assert r.status_code == 200

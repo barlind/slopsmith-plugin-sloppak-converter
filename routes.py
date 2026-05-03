@@ -326,7 +326,7 @@ def setup(app: FastAPI, context: dict) -> None:
             candidate.relative_to(dlc_resolved)  # raises ValueError if outside
         except (ValueError, OSError):
             return {"skipped": True, "filename": filename, "reason": "not_found"}
-        if not candidate.exists():
+        if not candidate.is_file():
             return {"skipped": True, "filename": filename, "reason": "not_found"}
         if not reconvert and _sloppak_already_exists(dlc_root, filename):
             return {"skipped": True, "filename": filename, "reason": "already_converted"}
@@ -602,6 +602,8 @@ def setup(app: FastAPI, context: dict) -> None:
         # Query all PSARCs matching the user's filters. We page in 100-
         # row batches (the per-call clamp imposed by query_page); full
         # library iteration is fine for this use case (one click).
+        fav_raw = qp.get("favorites") or "0"
+        favorites_only = fav_raw == "1"
         psarc_files: list[str] = []
         page = 0
         size = 100  # `query_page` clamps at 100
@@ -612,7 +614,7 @@ def setup(app: FastAPI, context: dict) -> None:
                 size=size,
                 sort=qp.get("sort", "artist"),
                 direction=qp.get("direction", "asc"),
-                favorites_only=bool(int(qp.get("favorites", "0") or "0")),
+                favorites_only=favorites_only,
                 format_filter="psarc",
                 arrangements_has=_split_csv(qp.get("arrangements_has", "")),
                 arrangements_lacks=_split_csv(qp.get("arrangements_lacks", "")),

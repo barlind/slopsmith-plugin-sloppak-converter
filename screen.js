@@ -217,6 +217,7 @@
                 gap: 8px; flex-wrap: wrap; align-items: center;
             }
             body.sloppak-bulk-mode #sloppak-bulk-bar { display: flex; }
+            body.sloppak-on-converter-screen #sloppak-bulk-bar { display: none !important; }
             #sloppak-bulk-bar .sb-btn {
                 background: rgba(160, 120, 255, 0.15);
                 color: #e9d5ff;
@@ -1050,6 +1051,11 @@
                 // slopsmith.emit dispatches CustomEvent; payload lives in .detail
                 const id = ev && ev.detail && ev.detail.id;
                 if (!id) return;
+                // Suppress the bulk bar while on the Conversions dashboard —
+                // bulk actions (Convert selected / Convert missing) only make
+                // sense from the library workflow screens.
+                document.body.classList.toggle('sloppak-on-converter-screen',
+                                               id === OUR_SCREEN_ID);
                 if (id === OUR_SCREEN_ID) {
                     try { localStorage.setItem(LAST_SCREEN_KEY, id); } catch (_) {}
                 } else {
