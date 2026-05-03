@@ -303,23 +303,28 @@ def setup(app: FastAPI, context: dict) -> None:
         # No running event loop at setup time — happens when the plugin is
         # initialised synchronously (e.g. test fixtures, alternate embeddings).
         # Register a startup handler so the worker is created as soon as the
-        # ASGI lifespan fires. The guard prevents double-start if the try
-        # branch ran first on a subsequent hot-reload.
-        _queue = asyncio.Queue()
-        _resume_event = asyncio.Event()
-        _resume_event.set()  # default = running
-        print("[sloppak_converter] no running loop at setup; worker will start on app startup")
+        # ASGI lifespan fires.  Guard both the queue re-creation and the handler
+        # registration: if a worker is already running (e.g. the try branch ran
+        # on a previous call), leave its queue intact so existing jobs keep
+        # draining.
+        if _worker_task is not None and not _worker_task.done():
+            print("[sloppak_converter] worker already running; skipping synchronous re-setup")
+        else:
+            _queue = asyncio.Queue()
+            _resume_event = asyncio.Event()
+            _resume_event.set()  # default = running
+            print("[sloppak_converter] no running loop at setup; worker will start on app startup")
 
-        @app.on_event("startup")
-        async def _start_worker_on_startup():
-            global _worker_task, _loop
-            # Capture the event loop so _schedule_broadcast works after startup.
-            _loop = asyncio.get_event_loop()
-            if _worker_task is None or _worker_task.done():
-                if _worker_task is not None and _worker_task.done():
-                    print("[sloppak_converter] previous worker task finished; restarting")
-                _worker_task = asyncio.create_task(_worker_loop())
-                print("[sloppak_converter] worker started (deferred startup)")
+            @app.on_event("startup")
+            async def _start_worker_on_startup():
+                global _worker_task, _loop
+                # Capture the event loop so _schedule_broadcast works after startup.
+                _loop = asyncio.get_event_loop()
+                if _worker_task is None or _worker_task.done():
+                    if _worker_task is not None and _worker_task.done():
+                        print("[sloppak_converter] previous worker task finished; restarting")
+                    _worker_task = asyncio.create_task(_worker_loop())
+                    print("[sloppak_converter] worker started (deferred startup)")
 
     async def _enqueue_one(filename: str, split: bool, *, reconvert: bool = False,
                             dlc_root: Path | None = None) -> dict:

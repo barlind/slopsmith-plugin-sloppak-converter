@@ -453,26 +453,36 @@
     async function doConvertSelected() {
         if (!selected.size) return;
         const filenames = [...selected];
-        const r = await fetch(`${API}/enqueue_bulk`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ filenames, split: demucsAvailable, reconvert: reconvertOpt }),
-        });
-        const data = await r.json();
-        announceBulkResult(data);
-        // Drop only the entries we successfully enqueued — keep skipped
-        // (e.g. already-converted) entries selected so the user sees
-        // what's left if they hit Reconvert and retry.
-        for (const e of (data.enqueued || [])) selected.delete(e.filename);
-        persistSelection();
-        // Sync UI checkboxes.
-        for (const e of (data.enqueued || [])) {
-            document.querySelectorAll(`[data-sloppak-bulk-filename="${cssEscape(e.filename)}"]`)
-                .forEach(cb => {
-                    cb.checked = false;
-                    const host = cb.closest('.song-card, .song-row');
-                    if (host) host.classList.remove('sloppak-checked');
-                });
+        try {
+            const r = await fetch(`${API}/enqueue_bulk`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ filenames, split: demucsAvailable, reconvert: reconvertOpt }),
+            });
+            if (!r.ok) {
+                console.warn(`[sloppak_converter] enqueue_bulk HTTP ${r.status}`);
+                alert(`Failed to enqueue: ${r.status} ${r.statusText}`);
+                return;
+            }
+            const data = await r.json();
+            announceBulkResult(data);
+            // Drop only the entries we successfully enqueued — keep skipped
+            // (e.g. already-converted) entries selected so the user sees
+            // what's left if they hit Reconvert and retry.
+            for (const e of (data.enqueued || [])) selected.delete(e.filename);
+            persistSelection();
+            // Sync UI checkboxes.
+            for (const e of (data.enqueued || [])) {
+                document.querySelectorAll(`[data-sloppak-bulk-filename="${cssEscape(e.filename)}"]`)
+                    .forEach(cb => {
+                        cb.checked = false;
+                        const host = cb.closest('.song-card, .song-row');
+                        if (host) host.classList.remove('sloppak-checked');
+                    });
+            }
+        } catch (err) {
+            console.warn('[sloppak_converter] doConvertSelected error:', err);
+            alert(`Failed to enqueue: ${err.message}`);
         }
         refreshBulkBar();
     }
@@ -483,45 +493,54 @@
         // matches what they're looking at. The query-string builder
         // lives in core; we replicate the read here rather than
         // depending on a private app.js export.
-        const params = new URLSearchParams();
-        const q = (document.getElementById('lib-filter') || {}).value || '';
-        const sort = (document.getElementById('lib-sort') || {}).value || '';
-        const format = (document.getElementById('lib-format') || {}).value || '';
-        const direction = (document.getElementById('lib-direction') || {}).value || '';
-        if (q.trim()) params.set('q', q.trim());
-        if (sort) params.set('sort', sort);
-        if (direction) params.set('direction', direction);
-        if (format) params.set('format', format);
-        // When the user is browsing their Favorites, scope the missing-sloppak
-        // query to favorites only so the queued set matches what they see.
-        if (_onFavoritesScreen) params.set('favorites', '1');
-        // Filter-drawer state lives in core's `_libFilters`. Forward it
-        // verbatim if the helper is available.
-        if (typeof window._applyLibFiltersToParams === 'function') {
-            window._applyLibFiltersToParams(params);
+        try {
+            const params = new URLSearchParams();
+            const q = (document.getElementById('lib-filter') || {}).value || '';
+            const sort = (document.getElementById('lib-sort') || {}).value || '';
+            const format = (document.getElementById('lib-format') || {}).value || '';
+            const direction = (document.getElementById('lib-direction') || {}).value || '';
+            if (q.trim()) params.set('q', q.trim());
+            if (sort) params.set('sort', sort);
+            if (direction) params.set('direction', direction);
+            if (format) params.set('format', format);
+            // When the user is browsing their Favorites, scope the missing-sloppak
+            // query to favorites only so the queued set matches what they see.
+            if (_onFavoritesScreen) params.set('favorites', '1');
+            // Filter-drawer state lives in core's `_libFilters`. Forward it
+            // verbatim if the helper is available.
+            if (typeof window._applyLibFiltersToParams === 'function') {
+                window._applyLibFiltersToParams(params);
+            }
+            const r = await fetch(`${API}/missing_sloppak?${params.toString()}`);
+            if (!r.ok) {
+                alert(`Error checking for missing sloppaks: ${r.status} ${r.statusText}`);
+                return;
+            }
+            const data = await r.json();
+            if (data.error) {
+                alert(`Error: ${data.error}`);
+                return;
+            }
+            const filenames = data.filenames || [];
+            if (!filenames.length) {
+                alert('No PSARCs missing a sloppak in the current view.');
+                return;
+            }
+            if (!confirm(`Enqueue ${filenames.length} PSARCs for conversion?`)) return;
+            const er = await fetch(`${API}/enqueue_bulk`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ filenames, split: demucsAvailable, reconvert: reconvertOpt }),
+            });
+            if (!er.ok) {
+                alert(`Failed to enqueue: ${er.status} ${er.statusText}`);
+                return;
+            }
+            announceBulkResult(await er.json());
+        } catch (err) {
+            console.warn('[sloppak_converter] doConvertMissing error:', err);
+            alert(`Failed to convert missing: ${err.message}`);
         }
-        const r = await fetch(`${API}/missing_sloppak?${params.toString()}`);
-        if (!r.ok) {
-            alert(`Error checking for missing sloppaks: ${r.status} ${r.statusText}`);
-            return;
-        }
-        const data = await r.json();
-        if (data.error) {
-            alert(`Error: ${data.error}`);
-            return;
-        }
-        const filenames = data.filenames || [];
-        if (!filenames.length) {
-            alert('No PSARCs missing a sloppak in the current view.');
-            return;
-        }
-        if (!confirm(`Enqueue ${filenames.length} PSARCs for conversion?`)) return;
-        const er = await fetch(`${API}/enqueue_bulk`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ filenames, split: demucsAvailable, reconvert: reconvertOpt }),
-        });
-        announceBulkResult(await er.json());
     }
 
     function announceBulkResult(data) {
