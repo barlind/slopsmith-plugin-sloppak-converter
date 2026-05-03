@@ -303,6 +303,8 @@ def setup(app: FastAPI, context: dict) -> None:
         async def _start_worker_on_startup():
             global _worker_task
             if _worker_task is None or _worker_task.done():
+                if _worker_task is not None and _worker_task.done():
+                    print("[sloppak_converter] previous worker task finished; restarting")
                 _worker_task = asyncio.create_task(_worker_loop())
                 print("[sloppak_converter] worker started (deferred startup)")
 

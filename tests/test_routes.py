@@ -666,8 +666,8 @@ def test_enqueue_enriches_job_tolerates_bad_arrangements_json(plugin_routes, tmp
     with client:
         r = client.post("/api/plugins/sloppak_converter/enqueue_bulk",
                         json={"filenames": [fn], "split": False})
-    assert r.json()["enqueued"][0]["job_id"] in plugin_routes._jobs
     job_id = r.json()["enqueued"][0]["job_id"]
+    assert job_id in plugin_routes._jobs
     assert plugin_routes._jobs[job_id]["arrangements"] == []
 
 
