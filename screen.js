@@ -944,52 +944,57 @@
     // Single click delegate on the dashboard root so we don't have to
     // re-bind on every render. Dispatches by data-attribute set in
     // queue.html and convJobRow().
-    let convClickDelegateInstalled = false;
+    let convClickDelegateRoot = null;
+    const convClickDelegateHandler = (ev) => {
+        const filter = ev.target.closest('[data-conv-filter]');
+        if (filter) {
+            convStateFilter = filter.dataset.convFilter;
+            renderConvQueue();
+            return;
+        }
+        const cancelOne = ev.target.closest('[data-conv-cancel]');
+        if (cancelOne) {
+            fetch(`${API}/jobs/${encodeURIComponent(cancelOne.dataset.convCancel)}`,
+                  { method: 'DELETE' }).catch(() => {});
+            return;
+        }
+        const retryOne = ev.target.closest('[data-conv-retry]');
+        if (retryOne) {
+            fetch(`${API}/enqueue_bulk`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ filenames: [retryOne.dataset.convRetry] }),
+            }).catch(() => {});
+            return;
+        }
+        const headerAction = ev.target.closest('[data-conv-action]');
+        if (!headerAction) return;
+        const action = headerAction.dataset.convAction;
+        if (action === 'toggle-pause') {
+            const path = convPaused ? 'resume' : 'pause';
+            fetch(`${API}/${path}`, { method: 'POST' })
+                .then(r => r.json())
+                .then(d => { convPaused = !!d.paused; renderConvQueue(); })
+                .catch(() => {});
+        } else if (action === 'cancel-all') {
+            if (!confirm('Cancel every queued job? Running jobs will continue.')) return;
+            fetch(`${API}/cancel_queued`, { method: 'POST' }).catch(() => {});
+        } else if (action === 'retry-failed') {
+            fetch(`${API}/retry_failed`, { method: 'POST' }).catch(() => {});
+        } else if (action === 'clear-finished') {
+            if (!confirm('Clear all finished (done / error / cancelled) jobs from the queue?')) return;
+            fetch(`${API}/clear_finished`, { method: 'POST' }).catch(() => {});
+        }
+    };
     function ensureConvClickDelegate() {
         const root = document.getElementById('plugin-sloppak_converter');
-        if (!root || convClickDelegateInstalled) return;
-        convClickDelegateInstalled = true;
-        root.addEventListener('click', (ev) => {
-            const filter = ev.target.closest('[data-conv-filter]');
-            if (filter) {
-                convStateFilter = filter.dataset.convFilter;
-                renderConvQueue();
-                return;
-            }
-            const cancelOne = ev.target.closest('[data-conv-cancel]');
-            if (cancelOne) {
-                fetch(`${API}/jobs/${encodeURIComponent(cancelOne.dataset.convCancel)}`,
-                      { method: 'DELETE' }).catch(() => {});
-                return;
-            }
-            const retryOne = ev.target.closest('[data-conv-retry]');
-            if (retryOne) {
-                fetch(`${API}/enqueue_bulk`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ filenames: [retryOne.dataset.convRetry] }),
-                }).catch(() => {});
-                return;
-            }
-            const headerAction = ev.target.closest('[data-conv-action]');
-            if (!headerAction) return;
-            const action = headerAction.dataset.convAction;
-            if (action === 'toggle-pause') {
-                const path = convPaused ? 'resume' : 'pause';
-                fetch(`${API}/${path}`, { method: 'POST' })
-                    .then(r => r.json())
-                    .then(d => { convPaused = !!d.paused; renderConvQueue(); })
-                    .catch(() => {});
-            } else if (action === 'cancel-all') {
-                if (!confirm('Cancel every queued job? Running jobs will continue.')) return;
-                fetch(`${API}/cancel_queued`, { method: 'POST' }).catch(() => {});
-            } else if (action === 'retry-failed') {
-                fetch(`${API}/retry_failed`, { method: 'POST' }).catch(() => {});
-            } else if (action === 'clear-finished') {
-                if (!confirm('Clear all finished (done / error / cancelled) jobs from the queue?')) return;
-                fetch(`${API}/clear_finished`, { method: 'POST' }).catch(() => {});
-            }
-        });
+        if (!root) return;
+        if (convClickDelegateRoot === root) return;
+        if (convClickDelegateRoot) {
+            convClickDelegateRoot.removeEventListener('click', convClickDelegateHandler);
+        }
+        convClickDelegateRoot = root;
+        convClickDelegateRoot.addEventListener('click', convClickDelegateHandler);
     }
 
     // Watch for the dashboard DOM appearing (it's mounted lazily when
