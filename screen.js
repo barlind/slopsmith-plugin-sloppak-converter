@@ -562,8 +562,10 @@
             banner.textContent = msg;
             if (ok > 0) {
                 panelDismissed = false;
-                p.style.display = 'block';
             }
+            // Always show the panel so skipped-only results ("all already
+            // converted") are visible rather than silently disappearing.
+            p.style.display = 'block';
             p.appendChild(banner);
             setTimeout(() => banner.remove(), 4000);
         } catch (_) { console.info('[sloppak_converter]', msg); }
@@ -1080,10 +1082,14 @@
     function checkConvDashboardMount() {
         if (!document.getElementById('conv-summary')) {
             if (convDashboardMounted) {
-                // Dashboard was just removed; clear both mount flags so the
-                // next mount gets a clean initial render and a fresh delegate.
+                // Dashboard was just removed; remove the click delegate and
+                // clear mount flags so the next mount gets a clean initial
+                // render and a fresh delegate without stacking up listeners.
                 convDashboardMounted = false;
-                convClickDelegateRoot = null;
+                if (convClickDelegateRoot) {
+                    convClickDelegateRoot.removeEventListener('click', convClickDelegateHandler);
+                    convClickDelegateRoot = null;
+                }
             }
             return;
         }

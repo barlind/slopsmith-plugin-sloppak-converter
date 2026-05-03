@@ -592,17 +592,14 @@ def setup(app: FastAPI, context: dict) -> None:
     def clear_finished():
         """Evict `done | error | cancelled` jobs from `_jobs` so the
         dashboard doesn't grow unbounded across long-running sessions.
-        `queued` and `running` are preserved. Doesn't broadcast a
-        per-job removal event — clients should refetch the snapshot
-        on next WS reconnect or `GET /jobs` if they need a clean view.
-        The dashboard does this on its own re-render."""
+        `queued` and `running` are preserved. Broadcasts a fresh
+        `snapshot` event so connected dashboards see the cleared state
+        immediately without needing to reconnect or refetch."""
         cleared = 0
         for job_id in list(_jobs.keys()):
             if _jobs[job_id]["state"] in ("done", "error", "cancelled"):
                 _jobs.pop(job_id, None)
                 cleared += 1
-        # Push a fresh snapshot so connected dashboards see the cleared
-        # state without needing to reconnect.
         _schedule_broadcast({
             "type": "snapshot",
             "jobs": [_public_job(j) for j in _jobs.values()],
