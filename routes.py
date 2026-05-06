@@ -39,25 +39,21 @@ from sloppak_convert import (  # noqa: E402
     split_sloppak_stems,
     demucs_available,
     sanitize_stem,
+    _get_demucs_server_url as _demucs_server_url,
 )
+
+
+def _split_available() -> bool:
+    """Stem splitting can run if either local demucs is importable
+    or a remote demucs server is configured. Centralized so the
+    job-queue gate and the module-load status log stay in sync."""
+    return demucs_available() or _demucs_server_url() is not None
 
 
 # ── Check demucs availability at module load ─────────────────────────────────
 
-# Print status message about demucs availability
 if not demucs_available():
-    # Check if demucs server is configured
-    _config_dir = Path(os.environ.get("CONFIG_DIR", "/config"))
-    _config_path = _config_dir / "config.json"
-    _server_url = None
-    try:
-        if _config_path.exists():
-            import json
-            _cfg = json.loads(_config_path.read_text())
-            _server_url = _cfg.get("demucs_server_url")
-    except Exception:
-        pass
-    
+    _server_url = _demucs_server_url()
     if _server_url:
         print(f"[sloppak_converter] Local demucs not available — using configured server ({_server_url})")
     else:
@@ -226,9 +222,11 @@ def _run_job_sync(job: dict) -> None:
     convert_psarc_to_sloppak(psarc_path, out_path, as_dir=False, progress_cb=progress_cb)
 
     if split:
-        if not demucs_available():
+        if not _split_available():
             progress_cb(0.9, "packing",
-                        "Demucs not installed — skipped stem split")
+                        "Demucs not installed and no demucs server configured "
+                        "— skipped stem split. Set Settings → Demucs Server "
+                        "or install demucs locally to enable splitting.")
             job["demucs_skipped"] = True
         else:
             # Split takes up the second half of the progress bar conceptually,
