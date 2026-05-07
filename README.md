@@ -27,7 +27,7 @@ git clone https://github.com/topkoa/slopsmith-plugin-sloppak-converter.git slopp
 docker compose restart
 ```
 
-On first boot the plugin's `requirements.txt` installs `torch`, `torchaudio`, `torchcodec`, and `demucs` (CPU wheels) into Slopsmith's persistent `/config/pip_packages` volume. This is a ~1.5 GB download and can take several minutes the first time — subsequent restarts are instant thanks to the install marker.
+On first boot the plugin's `requirements.txt` installs `torch`, `torchaudio`, and `demucs` (CPU wheels) into Slopsmith's persistent `/config/pip_packages` volume. This is a ~1.2 GB download and can take several minutes the first time — subsequent restarts are instant thanks to the install marker.
 
 Model weights (~50 MB per model) cache to `/config/torch_cache` so they're not re-downloaded on container rebuild.
 
@@ -79,6 +79,7 @@ Injects a Convert button into every library card via a `MutationObserver` that c
 ## Requirements
 
 - Slopsmith with `.sloppak` format support and the `lib/sloppak_convert.py` module (available on the `feature/sloppak-format` branch and its merged descendants)
+- **Slopsmith core with the demucs subprocess `torchaudio.save` → `soundfile` shim** ([byrongamatos/slopsmith#203](https://github.com/byrongamatos/slopsmith/pull/203), shipped in versions newer than 0.2.4). This plugin (1.0.2+) drops the `torchcodec` dependency that recent torchaudio routes `.save()` through; without the core shim the demucs subprocess crashes at the first stem write with `ImportError: TorchCodec is required for save_with_torchcodec`. Pin the plugin to `<= 1.0.1` if you must run on an older core.
 - Python 3.10+ with `vgmstream-cli` and `ffmpeg` on `PATH` inside the Slopsmith container (already provided by the standard Slopsmith Docker image)
 - ~2 GB free disk in the persistent `/config` volume for torch + demucs + model weights
 

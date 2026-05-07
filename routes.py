@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import sys
 import time
 import traceback
@@ -48,6 +49,65 @@ def _split_available() -> bool:
     or a remote demucs server is configured. Centralized so the
     job-queue gate and the module-load status log stay in sync."""
     return demucs_available() or _demucs_server_url() is not None
+
+
+def _cleanup_stale_torchcodec() -> None:
+    """Remove leftover torchcodec install from prior plugin versions.
+
+    pip install --target is additive, so dropping torchcodec from
+    requirements.txt does not delete the on-disk install. Recent torchaudio
+    routes torchaudio.save through save_with_torchcodec, which loads
+    torchcodec; on Windows desktop the bundled vgmstream-patched FFmpeg DLLs
+    on PATH break torchcodec's symbol resolution and the demucs subprocess
+    crashes with OSError. The core repo's bootstrap shim sidesteps the
+    .save path; this hook removes the stale install so other torchaudio
+    code paths cannot accidentally probe it. Idempotent: no-op when nothing
+    to remove.
+    """
+    config_dir = os.environ.get("CONFIG_DIR")
+    if not config_dir:
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            # Windows desktop bundle.
+            config_dir = str(Path(appdata) / "slopsmith-desktop" / "slopsmith-config")
+        elif Path("/config").is_dir():
+            # Linux Docker convention: Slopsmith config is mounted at /config.
+            config_dir = "/config"
+        else:
+            # Last-resort Windows fallback for the case where APPDATA is
+            # unset (rare; e.g. service contexts). Linux installs without
+            # CONFIG_DIR or /config land here too — the `is_dir()` guard
+            # below makes the hook a safe no-op.
+            config_dir = str(Path.home() / "AppData" / "Roaming"
+                             / "slopsmith-desktop" / "slopsmith-config")
+    pkgs = Path(config_dir) / "pip_packages"
+    if not pkgs.is_dir():
+        return
+    removed = []
+    failed = []
+    for pattern in ("torchcodec", "torchcodec-*.dist-info"):
+        for p in pkgs.glob(pattern):
+            try:
+                shutil.rmtree(p)
+            except OSError as e:
+                # Best-effort: log so the user has an actionable signal if a
+                # stale install survives (file lock, permissions). Don't raise
+                # — failing to clean up should not block the rest of plugin
+                # init, since the core bootstrap shim makes the .save path
+                # work regardless.
+                print(f"[sloppak_converter] failed to remove {p}: {e}")
+            if p.exists():
+                failed.append(p.name)
+            else:
+                removed.append(p.name)
+    if removed:
+        print(f"[sloppak_converter] removed stale torchcodec install: {', '.join(removed)}")
+    if failed:
+        print(f"[sloppak_converter] WARNING: stale torchcodec paths still present after cleanup: {', '.join(failed)}. "
+              f"Remove manually from {pkgs} if Demucs splits start failing.")
+
+
+_cleanup_stale_torchcodec()
 
 
 # ── Check demucs availability at module load ─────────────────────────────────
