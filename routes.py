@@ -264,9 +264,12 @@ def _run_job_sync(job: dict) -> None:
     split = bool(job.get("split", False))
 
     get_dlc = _context.get("get_dlc_dir")
-    dlc_root: Path | None = get_dlc() if callable(get_dlc) else None
-    if not dlc_root:
+    dlc_raw = get_dlc() if callable(get_dlc) else None
+    if not dlc_raw:
         raise RuntimeError("DLC folder is not configured")
+    # Coerce to Path so callers passing str (e.g. test stubs, or future host
+    # implementations) work the same as the canonical Path-returning shape.
+    dlc_root: Path = Path(dlc_raw)
 
     psarc_path = dlc_root / filename
     if not psarc_path.exists():
