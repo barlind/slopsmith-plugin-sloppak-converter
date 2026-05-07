@@ -315,6 +315,29 @@ def _run_job_sync(job: dict) -> None:
     except Exception:
         pass
 
+    # Index the new sloppak in the host's metadata DB so it shows up in the
+    # library immediately. Without this, the new file lands on disk but the
+    # library only picks it up on the next periodic rescan (every 5 min) or
+    # via a manual /api/rescan, leaving users to wonder where their
+    # just-converted song went. Failures here are non-fatal — the conversion
+    # itself already succeeded; the user can recover with a manual rescan.
+    try:
+        meta_db = _context.get("meta_db")
+        extract_meta = _context.get("extract_meta")
+        get_dlc_dir = _context.get("get_dlc_dir")
+        if meta_db and extract_meta and get_dlc_dir and out_path.exists():
+            dlc_dir = Path(get_dlc_dir())
+            try:
+                rel = out_path.relative_to(dlc_dir).as_posix()
+            except ValueError:
+                # out_path lives outside DLC root — fall back to bare name
+                # (mirrors server.py:_rel behavior).
+                rel = out_path.name
+            st = out_path.stat()
+            meta_db.put(rel, st.st_mtime, st.st_size, extract_meta(out_path))
+    except Exception as e:
+        print(f"[sloppak_converter] failed to index {out_path} in meta_db: {e}")
+
 
 async def _worker_loop() -> None:
     while True:
