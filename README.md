@@ -27,7 +27,7 @@ git clone https://github.com/topkoa/slopsmith-plugin-sloppak-converter.git slopp
 docker compose restart
 ```
 
-On first boot the plugin's `requirements.txt` installs `torch`, `torchaudio`, `torchcodec`, and `demucs` (CPU wheels) into Slopsmith's persistent `/config/pip_packages` volume. This is a ~1.5 GB download and can take several minutes the first time — subsequent restarts are instant thanks to the install marker.
+On first boot the plugin's `requirements.txt` installs `torch`, `torchaudio`, and `demucs` (CPU wheels) into Slopsmith's persistent `/config/pip_packages` volume. This is a ~1.2 GB download and can take several minutes the first time — subsequent restarts are instant thanks to the install marker.
 
 Model weights (~50 MB per model) cache to `/config/torch_cache` so they're not re-downloaded on container rebuild.
 
