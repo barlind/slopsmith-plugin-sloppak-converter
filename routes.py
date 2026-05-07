@@ -68,8 +68,17 @@ def _cleanup_stale_torchcodec() -> None:
     if not config_dir:
         appdata = os.environ.get("APPDATA")
         if appdata:
+            # Windows desktop bundle.
             config_dir = str(Path(appdata) / "slopsmith-desktop" / "slopsmith-config")
+        elif Path("/config").is_dir():
+            # Linux Docker default — matches the rest of routes.py
+            # (`os.environ.get("CONFIG_DIR", "/config")`).
+            config_dir = "/config"
         else:
+            # Last-resort Windows fallback for the case where APPDATA is
+            # unset (rare; e.g. service contexts). Linux installs without
+            # CONFIG_DIR or /config land here too — the `is_dir()` guard
+            # below makes the hook a safe no-op.
             config_dir = str(Path.home() / "AppData" / "Roaming"
                              / "slopsmith-desktop" / "slopsmith-config")
     pkgs = Path(config_dir) / "pip_packages"
