@@ -71,8 +71,7 @@ def _cleanup_stale_torchcodec() -> None:
             # Windows desktop bundle.
             config_dir = str(Path(appdata) / "slopsmith-desktop" / "slopsmith-config")
         elif Path("/config").is_dir():
-            # Linux Docker default — matches the rest of routes.py
-            # (`os.environ.get("CONFIG_DIR", "/config")`).
+            # Linux Docker convention: Slopsmith config is mounted at /config.
             config_dir = "/config"
         else:
             # Last-resort Windows fallback for the case where APPDATA is
