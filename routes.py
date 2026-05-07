@@ -76,13 +76,27 @@ def _cleanup_stale_torchcodec() -> None:
     if not pkgs.is_dir():
         return
     removed = []
+    failed = []
     for pattern in ("torchcodec", "torchcodec-*.dist-info"):
         for p in pkgs.glob(pattern):
-            shutil.rmtree(p, ignore_errors=True)
-            if not p.exists():
+            try:
+                shutil.rmtree(p)
+            except OSError as e:
+                # Best-effort: log so the user has an actionable signal if a
+                # stale install survives (file lock, permissions). Don't raise
+                # — failing to clean up should not block the rest of plugin
+                # init, since the core bootstrap shim makes the .save path
+                # work regardless.
+                print(f"[sloppak_converter] failed to remove {p}: {e}")
+            if p.exists():
+                failed.append(p.name)
+            else:
                 removed.append(p.name)
     if removed:
         print(f"[sloppak_converter] removed stale torchcodec install: {', '.join(removed)}")
+    if failed:
+        print(f"[sloppak_converter] WARNING: stale torchcodec paths still present after cleanup: {', '.join(failed)}. "
+              f"Remove manually from {pkgs} if Demucs splits start failing.")
 
 
 _cleanup_stale_torchcodec()
