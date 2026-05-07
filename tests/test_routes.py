@@ -789,3 +789,156 @@ def test_setup_repopulates_queue_with_existing_queued_jobs(plugin_routes, tmp_pa
 
     asyncio.run(_run())
 
+
+# ── meta_db indexing on conversion done ──────────────────────────────────────
+
+
+def _make_touching_convert(monkeypatch, plugin_routes):
+    """Patch convert_psarc_to_sloppak so it creates out_path on disk,
+    simulating a real conversion without running the actual pipeline."""
+    def _touching(_psarc_path, out_path, **kwargs):
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"\x00" * 32)
+    monkeypatch.setattr(plugin_routes, "convert_psarc_to_sloppak", _touching)
+
+
+def test_run_job_sync_calls_meta_db_put_with_correct_args(
+    plugin_routes, monkeypatch, tmp_path
+):
+    """_run_job_sync must call meta_db.put() once after a successful
+    conversion, passing the relative path, mtime, size, and the dict
+    returned by extract_meta."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    fn = _seed_psarc(dlc, "artist_song_p.psarc")
+    _make_touching_convert(monkeypatch, plugin_routes)
+
+    put_calls = []
+
+    class _TrackingMetaDB:
+        def put(self, rel, mtime, size, meta):
+            put_calls.append({"rel": rel, "mtime": mtime, "size": size, "meta": meta})
+
+    fake_meta = {"title": "Test Song", "stem_ids": [], "stem_count": 0}
+
+    def _fake_extract_meta(path):
+        return fake_meta
+
+    plugin_routes._context = {
+        "get_dlc_dir": lambda: str(dlc),
+        "meta_db": _TrackingMetaDB(),
+        "extract_meta": _fake_extract_meta,
+        "config_dir": dlc,
+    }
+
+    expected_stem = plugin_routes._stem_for_psarc(fn)
+    job = {"id": "test-job-1", "filename": fn, "split": False}
+    plugin_routes._run_job_sync(job)
+
+    assert len(put_calls) == 1, "meta_db.put must be called exactly once"
+    call = put_calls[0]
+    assert call["rel"] == f"sloppak/{expected_stem}.sloppak"
+    assert call["mtime"] > 0
+    assert call["size"] == 32
+    assert call["meta"] is fake_meta
+
+
+def test_run_job_sync_meta_db_put_failure_does_not_raise(
+    plugin_routes, monkeypatch, tmp_path
+):
+    """A meta_db.put() error must not propagate — conversion already
+    succeeded, users can recover via a manual rescan."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    fn = _seed_psarc(dlc, "song_p.psarc")
+    _make_touching_convert(monkeypatch, plugin_routes)
+
+    class _BrokenPutDB:
+        def put(self, *args, **kwargs):
+            raise RuntimeError("DB write failure")
+
+    plugin_routes._context = {
+        "get_dlc_dir": lambda: str(dlc),
+        "meta_db": _BrokenPutDB(),
+        "extract_meta": lambda path: {},
+        "config_dir": dlc,
+    }
+
+    job = {"id": "test-job-2", "filename": fn, "split": False}
+    # Must not raise even though put() raises.
+    plugin_routes._run_job_sync(job)
+    assert job.get("output_path") is not None
+
+
+def test_run_job_sync_skips_indexing_when_no_extract_meta(
+    plugin_routes, monkeypatch, tmp_path
+):
+    """When extract_meta is absent from context the indexing step must
+    be silently skipped — no AttributeError, no stray put() call."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    fn = _seed_psarc(dlc, "nosplit_p.psarc")
+    _make_touching_convert(monkeypatch, plugin_routes)
+
+    put_calls = []
+
+    class _TrackingMetaDB:
+        def put(self, *args, **kwargs):
+            put_calls.append(args)
+
+    plugin_routes._context = {
+        "get_dlc_dir": lambda: str(dlc),
+        "meta_db": _TrackingMetaDB(),
+        # extract_meta intentionally absent
+        "config_dir": dlc,
+    }
+
+    job = {"id": "test-job-3", "filename": fn, "split": False}
+    plugin_routes._run_job_sync(job)
+
+    assert put_calls == [], "put must not be called when extract_meta is missing"
+
+
+def test_run_job_sync_uses_basename_fallback_when_outside_dlc_root(
+    plugin_routes, monkeypatch, tmp_path
+):
+    """When out_path cannot be made relative to the DLC root, meta_db.put
+    must be called with just the basename (mirrors server.py:_rel)."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    fn = _seed_psarc(dlc, "outside_p.psarc")
+    _make_touching_convert(monkeypatch, plugin_routes)
+
+    put_calls = []
+
+    class _TrackingMetaDB:
+        def put(self, rel, mtime, size, meta):
+            put_calls.append(rel)
+
+    # Return the real DLC dir on the first call (so psarc_path and out_path
+    # are computed correctly), then a completely different path on subsequent
+    # calls so that out_path.relative_to(dlc_dir) raises ValueError and
+    # triggers the basename fallback.
+    call_count = [0]
+
+    def _shifting_dlc_dir():
+        call_count[0] += 1
+        if call_count[0] == 1:
+            return str(dlc)
+        return str(tmp_path / "completely_different_root")
+
+    plugin_routes._context = {
+        "get_dlc_dir": _shifting_dlc_dir,
+        "meta_db": _TrackingMetaDB(),
+        "extract_meta": lambda path: {},
+        "config_dir": dlc,
+    }
+
+    stem = plugin_routes._stem_for_psarc(fn)
+    expected_basename = f"{stem}.sloppak"
+
+    job = {"id": "test-job-4", "filename": fn, "split": False}
+    plugin_routes._run_job_sync(job)
+
+    assert len(put_calls) == 1, "put must be called once even for out-of-root paths"
+    assert put_calls[0] == expected_basename
