@@ -796,7 +796,7 @@ def test_setup_repopulates_queue_with_existing_queued_jobs(plugin_routes, tmp_pa
 def _make_touching_convert(monkeypatch, plugin_routes):
     """Patch convert_psarc_to_sloppak so it creates out_path on disk,
     simulating a real conversion without running the actual pipeline."""
-    def _touching(psarc_path, out_path, **kwargs):
+    def _touching(_psarc_path, out_path, **kwargs):
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_bytes(b"\x00" * 32)
     monkeypatch.setattr(plugin_routes, "convert_psarc_to_sloppak", _touching)
@@ -819,7 +819,7 @@ def test_run_job_sync_calls_meta_db_put_with_correct_args(
         def put(self, rel, mtime, size, meta):
             put_calls.append({"rel": rel, "mtime": mtime, "size": size, "meta": meta})
 
-    fake_meta = {"title": "Artist Song", "stem_ids": [], "stem_count": 0}
+    fake_meta = {"title": "Test Song", "stem_ids": [], "stem_count": 0}
 
     def _fake_extract_meta(path):
         return fake_meta
