@@ -643,12 +643,13 @@
         panel.style.cssText = `
             position: fixed; right: 16px; bottom: 16px; z-index: 9999;
             min-width: 260px; max-width: 340px;
+            max-height: calc(100vh - 32px);
             background: linear-gradient(145deg, #13132a 0%, #0d0d18 100%);
             border: 1px solid rgba(160, 120, 255, 0.25);
             border-radius: 12px; padding: 10px 12px;
             box-shadow: 0 10px 40px rgba(0,0,0,0.5);
             font-size: 12px; color: #cbd5e1;
-            display: none;
+            display: none; flex-direction: column;
         `;
         document.body.appendChild(panel);
         panel.addEventListener('click', (ev) => {
@@ -690,10 +691,9 @@
             p.style.display = 'none';
             return;
         }
-        p.style.display = 'block';
+        p.style.display = 'flex';
 
-        const rows = [];
-        rows.push(`<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;">
+        const header = `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;flex:0 0 auto;">
                        <span style="font-weight:600;color:#c4b5fd;">Sloppak converter</span>
                        <span style="display:flex;align-items:center;gap:8px;">
                            <a href="#" data-sloppak-panel-open="1"
@@ -704,7 +704,8 @@
                                    title="Dismiss (open Conversions tab to view full queue)"
                                    style="background:transparent;border:none;color:#6b7280;cursor:pointer;font-size:16px;line-height:1;padding:0 4px;">×</button>
                        </span>
-                   </div>`);
+                   </div>`;
+        const rows = [];
         for (const j of active) {
             const pct = Math.round((j.progress || 0) * 100);
             const name = j.filename.length > 34 ? j.filename.slice(0, 32) + '…' : j.filename;
@@ -729,7 +730,7 @@
                     ${icon} ${escapeHtml(name)}${j.state === 'error' ? ' — ' + escapeHtml(j.message || '') : ''}
                 </div>`);
         }
-        p.innerHTML = rows.join('');
+        p.innerHTML = header + `<div style="overflow-y:auto;flex:1 1 auto;min-height:0;">${rows.join('')}</div>`;
     }
 
     function escapeHtml(s) {
