@@ -197,6 +197,78 @@ def _now() -> float:
     return time.time()
 
 
+# ── Job persistence ───────────────────────────────────────────────────────────
+# Without this, every restart wipes the in-memory `_jobs` dict and any work the
+# user queued (often hundreds of bulk-enqueued PSARCs) is silently dropped on
+# the floor. Persist to a single JSON file under the host's config dir so a
+# restart picks up exactly where we left off. Saves are triggered on state
+# transitions / enqueue / removal only — not on progress ticks, which fire
+# many times per second during Demucs and would thrash the disk.
+
+_JOBS_FILENAME = "sloppak_converter_jobs.json"
+
+
+def _jobs_file() -> Path | None:
+    config_dir = _context.get("config_dir")
+    if not config_dir:
+        return None
+    return Path(config_dir) / _JOBS_FILENAME
+
+
+def _save_jobs() -> None:
+    """Atomic write of `_jobs` to disk. No-op if no config_dir is wired
+    (early bootstrap, exotic test harnesses). Safe to call from the loop
+    thread — the payload is small JSON, single write, single rename."""
+    path = _jobs_file()
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        with tmp.open("w", encoding="utf-8") as f:
+            json.dump({"jobs": list(_jobs.values())}, f)
+        os.replace(tmp, path)
+    except Exception as e:
+        print(f"[sloppak_converter] failed to persist jobs: {e}")
+
+
+def _load_jobs_from_disk() -> None:
+    """Repopulate `_jobs` from the persisted JSON file. Called once during
+    setup() before the worker queue is filled. Any job left in `running`
+    state at shutdown is demoted to `queued` so the new worker picks it
+    back up — the previous worker died mid-conversion and progress is
+    not recoverable across processes.
+
+    Idempotent: clears `_jobs` first so re-running setup (test reloads,
+    repeated lifespan starts) doesn't double up."""
+    path = _jobs_file()
+    if path is None or not path.exists():
+        return
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        print(f"[sloppak_converter] failed to read persisted jobs at {path}: {e}")
+        return
+    jobs = data.get("jobs") if isinstance(data, dict) else None
+    if not isinstance(jobs, list):
+        return
+    _jobs.clear()
+    for job in jobs:
+        if not isinstance(job, dict) or "id" not in job:
+            continue
+        if job.get("state") == "running":
+            # The worker that owned this job died with the previous
+            # process. Reset transient run-state so the new worker
+            # starts it cleanly from the top.
+            job["state"] = "queued"
+            job["progress"] = 0.0
+            job["stage"] = "queued"
+            job["message"] = ""
+            job["started_at"] = None
+        _jobs[job["id"]] = job
+
+
 def _public_job(job: dict) -> dict:
     """Strip internal fields before pushing to clients."""
     return {k: v for k, v in job.items() if not k.startswith("_")}
@@ -227,7 +299,13 @@ def _update_job(job_id: str, **fields) -> None:
     job = _jobs.get(job_id)
     if not job:
         return
+    state_changed = "state" in fields and fields["state"] != job.get("state")
     job.update(fields)
+    # Only persist on state transitions. `_make_progress_cb` calls
+    # `_update_job`-equivalent paths many times a second during Demucs;
+    # writing the full jobs file on each tick would thrash the disk.
+    if state_changed:
+        _save_jobs()
     _schedule_broadcast({"type": "job_update", "job": _public_job(job)})
 
 
@@ -376,6 +454,11 @@ def setup(app: FastAPI, context: dict) -> None:
     global _queue, _loop, _worker_task, _context, _resume_event
     _context = context
 
+    # Rehydrate any persisted job state before the worker starts so
+    # `_fill_queue_from_jobs()` finds the queued items left behind by
+    # the previous process and the worker drains them automatically.
+    _load_jobs_from_disk()
+
     # Start worker immediately. Core's plugin loader marshals setup() back
     # onto the event-loop thread (server.py:_route_setup_on_main), so
     # `get_running_loop()` and `create_task` both work here. A late-
@@ -522,6 +605,7 @@ def setup(app: FastAPI, context: dict) -> None:
             "arrangements": meta.get("arrangements", []),
         }
         _jobs[job_id] = job
+        _save_jobs()
         await _queue.put(job_id)
         await _broadcast({"type": "job_update", "job": _public_job(job)})
         return {"ok": True, "filename": filename, "job_id": job_id}
@@ -665,6 +749,7 @@ def setup(app: FastAPI, context: dict) -> None:
             return {"error": "not found"}
         if job["state"] == "queued":
             job["state"] = "cancelled"
+            _save_jobs()
             await _broadcast({"type": "job_update", "job": _public_job(job)})
             return {"ok": True}
         return {"error": f"cannot cancel job in state {job['state']}"}
@@ -683,6 +768,7 @@ def setup(app: FastAPI, context: dict) -> None:
                 job["state"] = "cancelled"
                 n += 1
         if n:
+            _save_jobs()
             # Send one snapshot instead of a per-job broadcast to avoid a
             # burst of hundreds of events when cancelling a large queue.
             await _broadcast({
@@ -752,6 +838,8 @@ def setup(app: FastAPI, context: dict) -> None:
             if _jobs[job_id]["state"] in ("done", "error", "cancelled"):
                 _jobs.pop(job_id, None)
                 cleared += 1
+        if cleared:
+            _save_jobs()
         await _broadcast({
             "type": "snapshot",
             "jobs": [_public_job(j) for j in _jobs.values()],

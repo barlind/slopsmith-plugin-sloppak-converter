@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 import os
 import sys
 from pathlib import Path
@@ -942,3 +943,126 @@ def test_run_job_sync_uses_basename_fallback_when_outside_dlc_root(
 
     assert len(put_calls) == 1, "put must be called once even for out-of-root paths"
     assert put_calls[0] == expected_basename
+
+
+# ── Persistence across restart (issue #20) ───────────────────────────────────
+
+
+def _reload_routes_module():
+    """Drop the routes module from sys.modules and re-import it so module-
+    level state (`_jobs`, `_queue`) is wiped. Used to simulate a fresh
+    server process picking up the persisted jobs file."""
+    if "routes" in sys.modules:
+        del sys.modules["routes"]
+    import routes
+    importlib.reload(routes)
+
+    async def _quiet_worker():
+        while True:
+            await asyncio.sleep(3600)
+    routes._worker_loop = _quiet_worker
+    return routes
+
+
+def test_queued_jobs_persist_across_restart(plugin_routes, tmp_path):
+    """A queued job written to disk before "shutdown" must come back as a
+    queued job after a fresh setup() with the same config_dir."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    fn = _seed_psarc(dlc, "song1_p.psarc")
+
+    app1 = _build_app_with_dlc(plugin_routes, dlc)
+    client1 = TestClient(app1)
+    with client1:
+        r = client1.post("/api/plugins/sloppak_converter/enqueue",
+                         json={"filename": fn, "split": False})
+        assert r.json().get("ok") is True
+        first_id = r.json()["job_id"]
+
+    jobs_file = dlc / "sloppak_converter_jobs.json"
+    assert jobs_file.exists(), "persistence file should be written on enqueue"
+
+    # Simulate restart: drop module state, re-import, run setup() again.
+    routes2 = _reload_routes_module()
+    app2 = _build_app_with_dlc(routes2, dlc)
+    client2 = TestClient(app2)
+    with client2:
+        r = client2.get("/api/plugins/sloppak_converter/jobs")
+    jobs = r.json()["jobs"]
+    assert len(jobs) == 1
+    assert jobs[0]["id"] == first_id
+    assert jobs[0]["state"] == "queued"
+    assert jobs[0]["filename"] == fn
+
+
+def test_running_jobs_demoted_to_queued_on_restart(plugin_routes, tmp_path):
+    """A job that was mid-conversion when the server died must come back
+    as queued (not running) so the new worker picks it up cleanly."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    _seed_psarc(dlc, "song1_p.psarc")
+
+    # Hand-write a persisted-jobs file with one running job and one cancelled.
+    jobs_file = dlc / "sloppak_converter_jobs.json"
+    jobs_file.write_text(json.dumps({
+        "jobs": [
+            {
+                "id": "running-1",
+                "filename": "song1_p.psarc",
+                "split": False,
+                "state": "running",
+                "progress": 0.42,
+                "stage": "splitting",
+                "message": "demucs in progress",
+                "started_at": 1234.0,
+            },
+            {
+                "id": "cancelled-1",
+                "filename": "song1_p.psarc",
+                "split": False,
+                "state": "cancelled",
+                "progress": 0.0,
+                "stage": "queued",
+                "message": "",
+            },
+        ]
+    }))
+
+    routes2 = _reload_routes_module()
+    app2 = _build_app_with_dlc(routes2, dlc)
+    client2 = TestClient(app2)
+    with client2:
+        r = client2.get("/api/plugins/sloppak_converter/jobs")
+    by_id = {j["id"]: j for j in r.json()["jobs"]}
+    assert by_id["running-1"]["state"] == "queued"
+    assert by_id["running-1"]["progress"] == 0.0
+    assert by_id["running-1"]["stage"] == "queued"
+    assert by_id["running-1"]["started_at"] is None
+    # Non-running terminal states are preserved verbatim.
+    assert by_id["cancelled-1"]["state"] == "cancelled"
+
+
+def test_clear_finished_updates_persistence(plugin_routes, tmp_path):
+    """After clear_finished evicts terminal jobs, the persisted file must
+    reflect that — otherwise the next restart resurrects them."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    fn = _seed_psarc(dlc, "song1_p.psarc")
+
+    app1 = _build_app_with_dlc(plugin_routes, dlc)
+    client1 = TestClient(app1)
+    with client1:
+        client1.post("/api/plugins/sloppak_converter/enqueue",
+                     json={"filename": fn, "split": False})
+        # Mark it done directly so clear_finished evicts it.
+        job_id = next(iter(plugin_routes._jobs))
+        plugin_routes._jobs[job_id]["state"] = "done"
+        plugin_routes._save_jobs()
+        client1.post("/api/plugins/sloppak_converter/clear_finished")
+
+    routes2 = _reload_routes_module()
+    app2 = _build_app_with_dlc(routes2, dlc)
+    client2 = TestClient(app2)
+    with client2:
+        r = client2.get("/api/plugins/sloppak_converter/jobs")
+    assert r.json()["jobs"] == []
