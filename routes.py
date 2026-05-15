@@ -279,6 +279,18 @@ def _load_jobs_from_disk() -> None:
     # worker. A corrupted or hand-edited persistence file should be
     # skipped row-by-row, not allowed to wedge the queue.
     _VALID_STATES = {"queued", "running", "done", "error", "cancelled"}
+    # Keys that `_run_job_sync` mutates directly on the worker thread.
+    # If a persisted row is missing any of these, the worker would
+    # *add* the key on retry — re-introducing the concurrent-mutation
+    # hazard the snapshot path in `_save_jobs()` is built to avoid.
+    # `setdefault` them so the worker only ever mutates existing values.
+    _WORKER_MUTATED_DEFAULTS = (
+        ("output_path", ""),
+        ("demucs_skipped", False),
+        ("result_stems", []),
+        ("result_stem_count", 0),
+        ("result_size", 0),
+    )
     for job in jobs:
         if not isinstance(job, dict):
             continue
@@ -294,6 +306,13 @@ def _load_jobs_from_disk() -> None:
         # `split` is read as a bool by the worker; coerce defensively
         # rather than skip an otherwise-valid row.
         job["split"] = bool(job.get("split", False))
+        # Fill in any worker-mutated keys missing from the persisted
+        # row (older persistence files, hand-edited rows, or rows from
+        # before result_* pre-init landed). Without this, retry of a
+        # loaded job would have the worker thread *add* these keys
+        # mid-conversion, racing concurrent `_save_jobs()` calls.
+        for key, default in _WORKER_MUTATED_DEFAULTS:
+            job.setdefault(key, default)
         if state == "running":
             # The worker that owned this job died with the previous
             # process. Reset transient run-state so the new worker

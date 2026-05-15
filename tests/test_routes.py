@@ -1075,6 +1075,32 @@ def test_malformed_persisted_jobs_are_skipped(plugin_routes, tmp_path):
     assert ids == ["good-1", "good-2"]
 
 
+def test_load_fills_worker_mutated_key_defaults(plugin_routes, tmp_path):
+    """A minimal persisted row (missing the result_* keys, output_path,
+    demucs_skipped) must be normalized on load so the worker thread
+    only ever mutates existing keys — never adds new ones — to keep
+    `_save_jobs()`'s snapshot pass race-free."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    (dlc / "sloppak_converter_jobs.json").write_text(json.dumps({
+        "jobs": [
+            {"id": "minimal", "filename": "x.psarc", "state": "queued", "split": False},
+        ]
+    }))
+
+    routes2 = _reload_routes_module()
+    app2 = _build_app_with_dlc(routes2, dlc)
+    client2 = TestClient(app2)
+    with client2:
+        r = client2.get("/api/plugins/sloppak_converter/jobs")
+    jobs = r.json()["jobs"]
+    assert len(jobs) == 1
+    job = jobs[0]
+    for key in ("output_path", "demucs_skipped", "result_stems",
+                "result_stem_count", "result_size"):
+        assert key in job, f"loaded job must have {key} pre-populated"
+
+
 def test_duplicate_setup_does_not_reload_jobs_while_worker_running(
     plugin_routes, tmp_path
 ):
