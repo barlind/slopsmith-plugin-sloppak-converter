@@ -310,12 +310,17 @@ def _update_job(job_id: str, **fields) -> None:
     job = _jobs.get(job_id)
     if not job:
         return
-    state_changed = "state" in fields and fields["state"] != job.get("state")
+    new_state = fields.get("state")
+    state_changed = "state" in fields and new_state != job.get("state")
     job.update(fields)
-    # Only persist on state transitions. `_make_progress_cb` calls
-    # `_update_job`-equivalent paths many times a second during Demucs;
-    # writing the full jobs file on each tick would thrash the disk.
-    if state_changed:
+    # Only persist on terminal state transitions. `_make_progress_cb`
+    # calls `_update_job`-equivalent paths many times a second during
+    # Demucs and would thrash the disk if we persisted ticks. Transitions
+    # *into* `running` are also skipped: `_load_jobs_from_disk()` demotes
+    # any `running` row back to `queued` on restart anyway, so writing
+    # the "running" delta costs an extra full-file rewrite per job and
+    # buys nothing. The next save (done/error) captures everything.
+    if state_changed and new_state != "running":
         _save_jobs()
     _schedule_broadcast({"type": "job_update", "job": _public_job(job)})
 
