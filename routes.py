@@ -226,12 +226,19 @@ def _save_jobs() -> None:
     path = _jobs_file()
     if path is None:
         return
-    # Shallow-copy each job dict on the loop thread to freeze the
-    # keyset/values against concurrent worker-thread writes. Loop-thread
-    # mutations of `_jobs` (add/remove/state changes) are serialized
-    # with this caller by the GIL + single-threaded async runtime.
-    snapshot = {"jobs": [dict(j) for j in list(_jobs.values())]}
     try:
+        # Shallow-copy each job dict on the loop thread to freeze the
+        # keyset/values against concurrent worker-thread writes. Loop-
+        # thread mutations of `_jobs` itself (add/remove/state changes)
+        # are serialized with this caller by the GIL + single-threaded
+        # async runtime. The result_* keys that `_run_job_sync` writes
+        # are pre-initialized in `_enqueue_one`, so the worker never
+        # adds new keys mid-snapshot — `dict(j)` only iterates a fixed
+        # keyset whose values may change but whose size does not.
+        # Snapshot construction is inside the try/except as defense in
+        # depth: if a future code path violates that invariant the
+        # exception is caught and logged, not bubbled up to the caller.
+        snapshot = {"jobs": [dict(j) for j in list(_jobs.values())]}
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(path.suffix + ".tmp")
         with tmp.open("w", encoding="utf-8") as f:
@@ -612,6 +619,14 @@ def setup(app: FastAPI, context: dict) -> None:
             "message": "",
             "output_path": "",
             "demucs_skipped": False,
+            # Pre-initialize the result_* keys so `_run_job_sync` only
+            # mutates values, never adds new keys. The save-time snapshot
+            # iterates each job dict, so a worker-thread `job["result_x"] = ...`
+            # against a not-yet-present key could otherwise race against
+            # a concurrent `dict(job)` on the loop thread.
+            "result_stems": [],
+            "result_stem_count": 0,
+            "result_size": 0,
             "created_at": _now(),
             "started_at": None,
             "finished_at": None,
