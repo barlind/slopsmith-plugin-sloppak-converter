@@ -1048,6 +1048,33 @@ def test_running_jobs_demoted_to_queued_on_restart(plugin_routes, tmp_path):
     assert by_id["cancelled-1"]["state"] == "cancelled"
 
 
+def test_malformed_persisted_jobs_are_skipped(plugin_routes, tmp_path):
+    """A corrupted or hand-edited persistence file with rows missing
+    required fields (filename, state, id) must not stall the queue.
+    Valid rows alongside invalid ones still load."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    (dlc / "sloppak_converter_jobs.json").write_text(json.dumps({
+        "jobs": [
+            {"id": "good-1", "filename": "ok.psarc", "state": "queued", "split": False},
+            {"id": "no-filename", "state": "queued"},
+            {"id": "bad-state", "filename": "x.psarc", "state": "garbage"},
+            {"filename": "no-id.psarc", "state": "queued"},
+            "not-a-dict",
+            {"id": "good-2", "filename": "ok2.psarc", "state": "done"},
+        ]
+    }))
+
+    routes2 = _reload_routes_module()
+    app2 = _build_app_with_dlc(routes2, dlc)
+    client2 = TestClient(app2)
+    with client2:
+        r = client2.get("/api/plugins/sloppak_converter/jobs")
+    jobs = r.json()["jobs"]
+    ids = sorted(j["id"] for j in jobs)
+    assert ids == ["good-1", "good-2"]
+
+
 def test_duplicate_setup_does_not_reload_jobs_while_worker_running(
     plugin_routes, tmp_path
 ):

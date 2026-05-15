@@ -272,10 +272,29 @@ def _load_jobs_from_disk() -> None:
     jobs = data.get("jobs") if isinstance(data, dict) else None
     if not isinstance(jobs, list):
         return
+    # Required fields + types. Downstream code (`_worker_loop`,
+    # `_run_job_sync`, dedupe in `_enqueue_one`, the retry/cancel paths)
+    # all index these directly with `job["filename"]` / `job["state"]`,
+    # so a row missing them would KeyError mid-drain and stall the
+    # worker. A corrupted or hand-edited persistence file should be
+    # skipped row-by-row, not allowed to wedge the queue.
+    _VALID_STATES = {"queued", "running", "done", "error", "cancelled"}
     for job in jobs:
-        if not isinstance(job, dict) or "id" not in job:
+        if not isinstance(job, dict):
             continue
-        if job.get("state") == "running":
+        job_id = job.get("id")
+        filename = job.get("filename")
+        state = job.get("state")
+        if (not isinstance(job_id, str) or not job_id
+                or not isinstance(filename, str) or not filename
+                or state not in _VALID_STATES):
+            print(f"[sloppak_converter] skipping malformed persisted job: "
+                  f"id={job_id!r} filename={filename!r} state={state!r}")
+            continue
+        # `split` is read as a bool by the worker; coerce defensively
+        # rather than skip an otherwise-valid row.
+        job["split"] = bool(job.get("split", False))
+        if state == "running":
             # The worker that owned this job died with the previous
             # process. Reset transient run-state so the new worker
             # starts it cleanly from the top.
@@ -284,7 +303,7 @@ def _load_jobs_from_disk() -> None:
             job["stage"] = "queued"
             job["message"] = ""
             job["started_at"] = None
-        _jobs[job["id"]] = job
+        _jobs[job_id] = job
 
 
 def _public_job(job: dict) -> dict:
