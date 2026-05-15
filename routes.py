@@ -465,11 +465,6 @@ def setup(app: FastAPI, context: dict) -> None:
     global _queue, _loop, _worker_task, _context, _resume_event
     _context = context
 
-    # Rehydrate any persisted job state before the worker starts so
-    # `_fill_queue_from_jobs()` finds the queued items left behind by
-    # the previous process and the worker drains them automatically.
-    _load_jobs_from_disk()
-
     # Start worker immediately. Core's plugin loader marshals setup() back
     # onto the event-loop thread (server.py:_route_setup_on_main), so
     # `get_running_loop()` and `create_task` both work here. A late-
@@ -480,6 +475,11 @@ def setup(app: FastAPI, context: dict) -> None:
     # actually started.  Recreating them unconditionally would orphan the
     # existing worker: it would keep blocking on the old queue's `get()`
     # while new enqueues go to the new queue, silently stalling all jobs.
+    #
+    # Persisted-job rehydration is gated on the same fresh-worker
+    # condition: `_load_jobs_from_disk()` clears `_jobs` and demotes
+    # running→queued, so calling it while an existing worker still owns
+    # the dict would clobber its in-flight state.
     def _fill_queue_from_jobs():
         """Re-enqueue jobs that are still marked 'queued' in _jobs but aren't
         yet in the new queue.  Called immediately after a fresh _queue is
@@ -493,6 +493,7 @@ def setup(app: FastAPI, context: dict) -> None:
     try:
         _loop = asyncio.get_running_loop()
         if _worker_task is None or _worker_task.done():
+            _load_jobs_from_disk()
             _queue = asyncio.Queue()
             _resume_event = asyncio.Event()
             _resume_event.set()  # default = running
@@ -512,6 +513,7 @@ def setup(app: FastAPI, context: dict) -> None:
         if _worker_task is not None and not _worker_task.done():
             print("[sloppak_converter] worker already running; skipping synchronous re-setup")
         else:
+            _load_jobs_from_disk()
             _queue = asyncio.Queue()
             _resume_event = asyncio.Event()
             _resume_event.set()  # default = running

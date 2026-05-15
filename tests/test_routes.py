@@ -1048,6 +1048,52 @@ def test_running_jobs_demoted_to_queued_on_restart(plugin_routes, tmp_path):
     assert by_id["cancelled-1"]["state"] == "cancelled"
 
 
+def test_duplicate_setup_does_not_reload_jobs_while_worker_running(
+    plugin_routes, tmp_path
+):
+    """If setup() is invoked again while the worker is still alive (e.g.
+    a host that re-runs plugin setup on a hot-reload), the load-from-disk
+    path must be skipped so it doesn't clobber the dict the running worker
+    owns — clearing _jobs or demoting a running job to queued would corrupt
+    in-flight state."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+
+    async def _run():
+        app1 = FastAPI()
+        context = {"get_dlc_dir": lambda: dlc, "config_dir": dlc}
+        plugin_routes._worker_task = None
+        plugin_routes.setup(app1, context)
+        worker_task = plugin_routes._worker_task
+        assert worker_task is not None and not worker_task.done()
+
+        # Mutate in-memory state in a way the persistence file does NOT
+        # reflect (the persistence file is still empty — no enqueue ran).
+        # A naive re-setup would clear this out via _load_jobs_from_disk.
+        plugin_routes._jobs["in-flight"] = {
+            "id": "in-flight",
+            "filename": "x.psarc",
+            "state": "running",
+            "progress": 0.42,
+        }
+
+        app2 = FastAPI()
+        plugin_routes.setup(app2, context)
+        # Worker still running, dict untouched, running job still running.
+        assert plugin_routes._worker_task is worker_task
+        assert "in-flight" in plugin_routes._jobs
+        assert plugin_routes._jobs["in-flight"]["state"] == "running"
+        assert plugin_routes._jobs["in-flight"]["progress"] == 0.42
+
+        worker_task.cancel()
+        try:
+            await worker_task
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(_run())
+
+
 def test_clear_finished_updates_persistence(plugin_routes, tmp_path):
     """After clear_finished evicts terminal jobs, the persisted file must
     reflect that — otherwise the next restart resurrects them."""
