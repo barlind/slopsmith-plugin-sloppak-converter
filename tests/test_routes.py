@@ -1101,6 +1101,33 @@ def test_load_fills_worker_mutated_key_defaults(plugin_routes, tmp_path):
         assert key in job, f"loaded job must have {key} pre-populated"
 
 
+def test_load_rejects_unsafe_filenames(plugin_routes, tmp_path):
+    """A hand-edited persistence file can't sneak absolute paths, parent
+    traversals, or non-.psarc filenames past the worker by going around
+    the enqueue-time validation."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    (dlc / "sloppak_converter_jobs.json").write_text(json.dumps({
+        "jobs": [
+            {"id": "abs", "filename": "/etc/passwd", "state": "queued", "split": False},
+            {"id": "trav", "filename": "../../etc/passwd", "state": "queued", "split": False},
+            {"id": "trav-nested", "filename": "subdir/../../../etc/passwd",
+             "state": "queued", "split": False},
+            {"id": "not-psarc", "filename": "evil.exe", "state": "queued", "split": False},
+            {"id": "no-ext", "filename": "evil", "state": "queued", "split": False},
+            {"id": "good", "filename": "real_p.psarc", "state": "queued", "split": False},
+        ]
+    }))
+
+    routes2 = _reload_routes_module()
+    app2 = _build_app_with_dlc(routes2, dlc)
+    client2 = TestClient(app2)
+    with client2:
+        r = client2.get("/api/plugins/sloppak_converter/jobs")
+    ids = sorted(j["id"] for j in r.json()["jobs"])
+    assert ids == ["good"]
+
+
 def test_load_default_lists_are_per_job_not_shared(plugin_routes, tmp_path):
     """Mutable defaults (result_stems) must be a fresh instance per job
     so mutating one job's list does not leak into other backfilled jobs."""

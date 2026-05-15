@@ -248,6 +248,32 @@ def _save_jobs() -> None:
         print(f"[sloppak_converter] failed to persist jobs: {e}")
 
 
+def _is_safe_psarc_relpath(filename: str) -> bool:
+    """Mirror the shape checks `_enqueue_one` / `_validate_and_load_meta_sync`
+    apply at enqueue time. Used on persistence load so a hand-edited or
+    corrupted jobs file can't sneak an absolute path / `..` traversal /
+    non-PSARC filename past the worker, where it would be joined onto
+    `dlc_root` and converted blindly.
+
+    Pure-syntactic check — no disk lookup. If `dlc_root` later resolves
+    the joined path outside its root (or the file is missing) the
+    worker's own error handling already kicks in; this is just the
+    first line of defence."""
+    if not isinstance(filename, str) or not filename:
+        return False
+    if not filename.lower().endswith(".psarc"):
+        return False
+    try:
+        p = Path(filename)
+    except (TypeError, ValueError):
+        return False
+    if p.is_absolute():
+        return False
+    if any(part == ".." for part in p.parts):
+        return False
+    return True
+
+
 def _load_jobs_from_disk() -> None:
     """Repopulate `_jobs` from the persisted JSON file. Called once during
     setup() before the worker queue is filled. Any job left in `running`
@@ -307,6 +333,14 @@ def _load_jobs_from_disk() -> None:
                 or state not in _VALID_STATES):
             print(f"[sloppak_converter] skipping malformed persisted job: "
                   f"id={job_id!r} filename={filename!r} state={state!r}")
+            continue
+        # Path-safety check matches enqueue-time validation so a
+        # hand-edited or corrupted persistence file can't smuggle an
+        # absolute path / `..` traversal / non-PSARC filename into the
+        # worker, where it would be joined onto `dlc_root` blindly.
+        if not _is_safe_psarc_relpath(filename):
+            print(f"[sloppak_converter] skipping persisted job with unsafe "
+                  f"filename: id={job_id!r} filename={filename!r}")
             continue
         # `split` is read as a bool by the worker; coerce defensively
         # rather than skip an otherwise-valid row.
