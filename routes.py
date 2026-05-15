@@ -197,6 +197,174 @@ def _now() -> float:
     return time.time()
 
 
+# ── Job persistence ───────────────────────────────────────────────────────────
+# Without this, every restart wipes the in-memory `_jobs` dict and any work the
+# user queued (often hundreds of bulk-enqueued PSARCs) is silently dropped on
+# the floor. Persist to a single JSON file under the host's config dir so a
+# restart picks up exactly where we left off. Saves are triggered on state
+# transitions / enqueue / removal only — not on progress ticks, which fire
+# many times per second during Demucs and would thrash the disk.
+
+_JOBS_FILENAME = "sloppak_converter_jobs.json"
+
+
+def _jobs_file() -> Path | None:
+    config_dir = _context.get("config_dir")
+    if not config_dir:
+        return None
+    return Path(config_dir) / _JOBS_FILENAME
+
+
+def _save_jobs() -> None:
+    """Atomic write of `_jobs` to disk. No-op if no config_dir is wired
+    (early bootstrap, exotic test harnesses). MUST be called from the
+    event-loop thread: `_run_job_sync` runs in an executor and mutates
+    job dicts (output_path, result_*) directly, so we snapshot each job
+    on the caller's thread before handing the payload to `json.dump`.
+    Without the snapshot, `json.dump` could see "dictionary changed size
+    during iteration" or persist a partially-mutated job."""
+    path = _jobs_file()
+    if path is None:
+        return
+    try:
+        # Shallow-copy each job dict on the loop thread to freeze the
+        # keyset/values against concurrent worker-thread writes. Loop-
+        # thread mutations of `_jobs` itself (add/remove/state changes)
+        # are serialized with this caller by the GIL + single-threaded
+        # async runtime. The result_* keys that `_run_job_sync` writes
+        # are pre-initialized in `_enqueue_one`, so the worker never
+        # adds new keys mid-snapshot — `dict(j)` only iterates a fixed
+        # keyset whose values may change but whose size does not.
+        # Snapshot construction is inside the try/except as defense in
+        # depth: if a future code path violates that invariant the
+        # exception is caught and logged, not bubbled up to the caller.
+        snapshot = {"jobs": [dict(j) for j in list(_jobs.values())]}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        with tmp.open("w", encoding="utf-8") as f:
+            json.dump(snapshot, f)
+        os.replace(tmp, path)
+    except Exception as e:
+        print(f"[sloppak_converter] failed to persist jobs: {e}")
+
+
+def _is_safe_psarc_relpath(filename: str) -> bool:
+    """Mirror the shape checks `_enqueue_one` / `_validate_and_load_meta_sync`
+    apply at enqueue time. Used on persistence load so a hand-edited or
+    corrupted jobs file can't sneak an absolute path / `..` traversal /
+    non-PSARC filename past the worker, where it would be joined onto
+    `dlc_root` and converted blindly.
+
+    Pure-syntactic check — no disk lookup. If `dlc_root` later resolves
+    the joined path outside its root (or the file is missing) the
+    worker's own error handling already kicks in; this is just the
+    first line of defence."""
+    if not isinstance(filename, str) or not filename:
+        return False
+    if not filename.lower().endswith(".psarc"):
+        return False
+    try:
+        p = Path(filename)
+    except (TypeError, ValueError):
+        return False
+    if p.is_absolute():
+        return False
+    if any(part == ".." for part in p.parts):
+        return False
+    return True
+
+
+def _load_jobs_from_disk() -> None:
+    """Repopulate `_jobs` from the persisted JSON file. Called once during
+    setup() before the worker queue is filled. Any job left in `running`
+    state at shutdown is demoted to `queued` so the new worker picks it
+    back up — the previous worker died mid-conversion and progress is
+    not recoverable across processes.
+
+    Idempotent: always clears `_jobs` first so re-running setup (test
+    reloads, repeated lifespan starts, or the persistence file being
+    deleted out from under us) reflects disk truth instead of leaving
+    stale in-memory rows."""
+    _jobs.clear()
+    path = _jobs_file()
+    if path is None or not path.exists():
+        return
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        print(f"[sloppak_converter] failed to read persisted jobs at {path}: {e}")
+        return
+    jobs = data.get("jobs") if isinstance(data, dict) else None
+    if not isinstance(jobs, list):
+        return
+    # Required fields + types. Downstream code (`_worker_loop`,
+    # `_run_job_sync`, dedupe in `_enqueue_one`, the retry/cancel paths)
+    # all index these directly with `job["filename"]` / `job["state"]`,
+    # so a row missing them would KeyError mid-drain and stall the
+    # worker. A corrupted or hand-edited persistence file should be
+    # skipped row-by-row, not allowed to wedge the queue.
+    _VALID_STATES = {"queued", "running", "done", "error", "cancelled"}
+    # Keys that `_run_job_sync` mutates directly on the worker thread.
+    # If a persisted row is missing any of these, the worker would
+    # *add* the key on retry — re-introducing the concurrent-mutation
+    # hazard the snapshot path in `_save_jobs()` is built to avoid.
+    # Backfill them so the worker only ever mutates existing values.
+    # Each entry is `(key, factory)` rather than `(key, value)` so
+    # mutable defaults (the `result_stems` list) get a fresh instance
+    # per job — a literal `[]` shared via `setdefault` would let any
+    # in-place mutation on one job's list bleed into every other
+    # backfilled job.
+    _WORKER_MUTATED_DEFAULTS = (
+        ("output_path", lambda: ""),
+        ("demucs_skipped", lambda: False),
+        ("result_stems", list),
+        ("result_stem_count", lambda: 0),
+        ("result_size", lambda: 0),
+    )
+    for job in jobs:
+        if not isinstance(job, dict):
+            continue
+        job_id = job.get("id")
+        filename = job.get("filename")
+        state = job.get("state")
+        if (not isinstance(job_id, str) or not job_id
+                or not isinstance(filename, str) or not filename
+                or state not in _VALID_STATES):
+            print(f"[sloppak_converter] skipping malformed persisted job: "
+                  f"id={job_id!r} filename={filename!r} state={state!r}")
+            continue
+        # Path-safety check matches enqueue-time validation so a
+        # hand-edited or corrupted persistence file can't smuggle an
+        # absolute path / `..` traversal / non-PSARC filename into the
+        # worker, where it would be joined onto `dlc_root` blindly.
+        if not _is_safe_psarc_relpath(filename):
+            print(f"[sloppak_converter] skipping persisted job with unsafe "
+                  f"filename: id={job_id!r} filename={filename!r}")
+            continue
+        # `split` is read as a bool by the worker; coerce defensively
+        # rather than skip an otherwise-valid row.
+        job["split"] = bool(job.get("split", False))
+        # Fill in any worker-mutated keys missing from the persisted
+        # row (older persistence files, hand-edited rows, or rows from
+        # before result_* pre-init landed). Without this, retry of a
+        # loaded job would have the worker thread *add* these keys
+        # mid-conversion, racing concurrent `_save_jobs()` calls.
+        for key, factory in _WORKER_MUTATED_DEFAULTS:
+            if key not in job:
+                job[key] = factory()
+        if state == "running":
+            # The worker that owned this job died with the previous
+            # process. Reset transient run-state so the new worker
+            # starts it cleanly from the top.
+            job["state"] = "queued"
+            job["progress"] = 0.0
+            job["stage"] = "queued"
+            job["message"] = ""
+            job["started_at"] = None
+        _jobs[job_id] = job
+
+
 def _public_job(job: dict) -> dict:
     """Strip internal fields before pushing to clients."""
     return {k: v for k, v in job.items() if not k.startswith("_")}
@@ -227,7 +395,18 @@ def _update_job(job_id: str, **fields) -> None:
     job = _jobs.get(job_id)
     if not job:
         return
+    new_state = fields.get("state")
+    state_changed = "state" in fields and new_state != job.get("state")
     job.update(fields)
+    # Only persist on terminal state transitions. `_make_progress_cb`
+    # calls `_update_job`-equivalent paths many times a second during
+    # Demucs and would thrash the disk if we persisted ticks. Transitions
+    # *into* `running` are also skipped: `_load_jobs_from_disk()` demotes
+    # any `running` row back to `queued` on restart anyway, so writing
+    # the "running" delta costs an extra full-file rewrite per job and
+    # buys nothing. The next save (done/error) captures everything.
+    if state_changed and new_state != "running":
+        _save_jobs()
     _schedule_broadcast({"type": "job_update", "job": _public_job(job)})
 
 
@@ -386,6 +565,11 @@ def setup(app: FastAPI, context: dict) -> None:
     # actually started.  Recreating them unconditionally would orphan the
     # existing worker: it would keep blocking on the old queue's `get()`
     # while new enqueues go to the new queue, silently stalling all jobs.
+    #
+    # Persisted-job rehydration is gated on the same fresh-worker
+    # condition: `_load_jobs_from_disk()` clears `_jobs` and demotes
+    # running→queued, so calling it while an existing worker still owns
+    # the dict would clobber its in-flight state.
     def _fill_queue_from_jobs():
         """Re-enqueue jobs that are still marked 'queued' in _jobs but aren't
         yet in the new queue.  Called immediately after a fresh _queue is
@@ -399,6 +583,7 @@ def setup(app: FastAPI, context: dict) -> None:
     try:
         _loop = asyncio.get_running_loop()
         if _worker_task is None or _worker_task.done():
+            _load_jobs_from_disk()
             _queue = asyncio.Queue()
             _resume_event = asyncio.Event()
             _resume_event.set()  # default = running
@@ -418,6 +603,7 @@ def setup(app: FastAPI, context: dict) -> None:
         if _worker_task is not None and not _worker_task.done():
             print("[sloppak_converter] worker already running; skipping synchronous re-setup")
         else:
+            _load_jobs_from_disk()
             _queue = asyncio.Queue()
             _resume_event = asyncio.Event()
             _resume_event.set()  # default = running
@@ -511,6 +697,14 @@ def setup(app: FastAPI, context: dict) -> None:
             "message": "",
             "output_path": "",
             "demucs_skipped": False,
+            # Pre-initialize the result_* keys so `_run_job_sync` only
+            # mutates values, never adds new keys. The save-time snapshot
+            # iterates each job dict, so a worker-thread `job["result_x"] = ...`
+            # against a not-yet-present key could otherwise race against
+            # a concurrent `dict(job)` on the loop thread.
+            "result_stems": [],
+            "result_stem_count": 0,
+            "result_size": 0,
             "created_at": _now(),
             "started_at": None,
             "finished_at": None,
@@ -522,6 +716,10 @@ def setup(app: FastAPI, context: dict) -> None:
             "arrangements": meta.get("arrangements", []),
         }
         _jobs[job_id] = job
+        # Persistence is deferred to the caller (single / bulk / retry
+        # endpoints) so a 1000-PSARC bulk enqueue writes the file once
+        # instead of N times with O(N) bytes per write — the inner
+        # write-amplification was O(N^2) total bytes.
         await _queue.put(job_id)
         await _broadcast({"type": "job_update", "job": _public_job(job)})
         return {"ok": True, "filename": filename, "job_id": job_id}
@@ -537,6 +735,7 @@ def setup(app: FastAPI, context: dict) -> None:
         reconvert = bool(data.get("reconvert", False))
         result = await _enqueue_one(filename, split, reconvert=reconvert)
         if "ok" in result:
+            _save_jobs()
             return {"ok": True, "job_id": result["job_id"]}
         # Map the new `skipped/reason` shape back to the legacy
         # `{error, job_id?}` shape so existing clients don't have to
@@ -612,6 +811,10 @@ def setup(app: FastAPI, context: dict) -> None:
                 if "job_id" in result:
                     entry["job_id"] = result["job_id"]
                 skipped.append(entry)
+        # Single flush at end of the bulk so we write the file once
+        # instead of once per enqueued PSARC.
+        if enqueued:
+            _save_jobs()
         return {"enqueued": enqueued, "skipped": skipped}
 
     @app.get("/api/plugins/sloppak_converter/jobs")
@@ -665,6 +868,7 @@ def setup(app: FastAPI, context: dict) -> None:
             return {"error": "not found"}
         if job["state"] == "queued":
             job["state"] = "cancelled"
+            _save_jobs()
             await _broadcast({"type": "job_update", "job": _public_job(job)})
             return {"ok": True}
         return {"error": f"cannot cancel job in state {job['state']}"}
@@ -683,6 +887,7 @@ def setup(app: FastAPI, context: dict) -> None:
                 job["state"] = "cancelled"
                 n += 1
         if n:
+            _save_jobs()
             # Send one snapshot instead of a per-job broadcast to avoid a
             # burst of hundreds of events when cancelling a large queue.
             await _broadcast({
@@ -735,6 +940,8 @@ def setup(app: FastAPI, context: dict) -> None:
                 if "job_id" in result:
                     entry["job_id"] = result["job_id"]
                 skipped.append(entry)
+        if enqueued:
+            _save_jobs()
         return {"enqueued": enqueued, "skipped": skipped}
 
     @app.post("/api/plugins/sloppak_converter/clear_finished")
@@ -752,6 +959,8 @@ def setup(app: FastAPI, context: dict) -> None:
             if _jobs[job_id]["state"] in ("done", "error", "cancelled"):
                 _jobs.pop(job_id, None)
                 cleared += 1
+        if cleared:
+            _save_jobs()
         await _broadcast({
             "type": "snapshot",
             "jobs": [_public_job(j) for j in _jobs.values()],
