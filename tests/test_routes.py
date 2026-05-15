@@ -755,13 +755,19 @@ def test_setup_repopulates_queue_with_existing_queued_jobs(plugin_routes, tmp_pa
     dlc = tmp_path / "dlc"
     dlc.mkdir()
 
-    # Pre-seed _jobs with one queued job before setup() runs.
-    plugin_routes._jobs["pre-existing-id"] = {
-        "id": "pre-existing-id",
-        "filename": "song_p.psarc",
-        "state": "queued",
-        "split": False,
-    }
+    # Pre-write the persisted jobs file so setup() rehydrates it. (In-memory
+    # pre-seeding no longer works because _load_jobs_from_disk clears _jobs
+    # first to honor its idempotency contract — the previous in-memory
+    # pattern was implicitly relying on module state surviving a "restart"
+    # in the same process, which the disk-backed flow deliberately doesn't.)
+    (dlc / "sloppak_converter_jobs.json").write_text(json.dumps({
+        "jobs": [{
+            "id": "pre-existing-id",
+            "filename": "song_p.psarc",
+            "state": "queued",
+            "split": False,
+        }]
+    }))
 
     async def _run():
         app = FastAPI()

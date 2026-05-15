@@ -217,16 +217,25 @@ def _jobs_file() -> Path | None:
 
 def _save_jobs() -> None:
     """Atomic write of `_jobs` to disk. No-op if no config_dir is wired
-    (early bootstrap, exotic test harnesses). Safe to call from the loop
-    thread — the payload is small JSON, single write, single rename."""
+    (early bootstrap, exotic test harnesses). MUST be called from the
+    event-loop thread: `_run_job_sync` runs in an executor and mutates
+    job dicts (output_path, result_*) directly, so we snapshot each job
+    on the caller's thread before handing the payload to `json.dump`.
+    Without the snapshot, `json.dump` could see "dictionary changed size
+    during iteration" or persist a partially-mutated job."""
     path = _jobs_file()
     if path is None:
         return
+    # Shallow-copy each job dict on the loop thread to freeze the
+    # keyset/values against concurrent worker-thread writes. Loop-thread
+    # mutations of `_jobs` (add/remove/state changes) are serialized
+    # with this caller by the GIL + single-threaded async runtime.
+    snapshot = {"jobs": [dict(j) for j in list(_jobs.values())]}
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(path.suffix + ".tmp")
         with tmp.open("w", encoding="utf-8") as f:
-            json.dump({"jobs": list(_jobs.values())}, f)
+            json.dump(snapshot, f)
         os.replace(tmp, path)
     except Exception as e:
         print(f"[sloppak_converter] failed to persist jobs: {e}")
@@ -239,8 +248,11 @@ def _load_jobs_from_disk() -> None:
     back up — the previous worker died mid-conversion and progress is
     not recoverable across processes.
 
-    Idempotent: clears `_jobs` first so re-running setup (test reloads,
-    repeated lifespan starts) doesn't double up."""
+    Idempotent: always clears `_jobs` first so re-running setup (test
+    reloads, repeated lifespan starts, or the persistence file being
+    deleted out from under us) reflects disk truth instead of leaving
+    stale in-memory rows."""
+    _jobs.clear()
     path = _jobs_file()
     if path is None or not path.exists():
         return
@@ -253,7 +265,6 @@ def _load_jobs_from_disk() -> None:
     jobs = data.get("jobs") if isinstance(data, dict) else None
     if not isinstance(jobs, list):
         return
-    _jobs.clear()
     for job in jobs:
         if not isinstance(job, dict) or "id" not in job:
             continue
@@ -605,7 +616,10 @@ def setup(app: FastAPI, context: dict) -> None:
             "arrangements": meta.get("arrangements", []),
         }
         _jobs[job_id] = job
-        _save_jobs()
+        # Persistence is deferred to the caller (single / bulk / retry
+        # endpoints) so a 1000-PSARC bulk enqueue writes the file once
+        # instead of N times with O(N) bytes per write — the inner
+        # write-amplification was O(N^2) total bytes.
         await _queue.put(job_id)
         await _broadcast({"type": "job_update", "job": _public_job(job)})
         return {"ok": True, "filename": filename, "job_id": job_id}
@@ -621,6 +635,7 @@ def setup(app: FastAPI, context: dict) -> None:
         reconvert = bool(data.get("reconvert", False))
         result = await _enqueue_one(filename, split, reconvert=reconvert)
         if "ok" in result:
+            _save_jobs()
             return {"ok": True, "job_id": result["job_id"]}
         # Map the new `skipped/reason` shape back to the legacy
         # `{error, job_id?}` shape so existing clients don't have to
@@ -696,6 +711,10 @@ def setup(app: FastAPI, context: dict) -> None:
                 if "job_id" in result:
                     entry["job_id"] = result["job_id"]
                 skipped.append(entry)
+        # Single flush at end of the bulk so we write the file once
+        # instead of once per enqueued PSARC.
+        if enqueued:
+            _save_jobs()
         return {"enqueued": enqueued, "skipped": skipped}
 
     @app.get("/api/plugins/sloppak_converter/jobs")
@@ -821,6 +840,8 @@ def setup(app: FastAPI, context: dict) -> None:
                 if "job_id" in result:
                     entry["job_id"] = result["job_id"]
                 skipped.append(entry)
+        if enqueued:
+            _save_jobs()
         return {"enqueued": enqueued, "skipped": skipped}
 
     @app.post("/api/plugins/sloppak_converter/clear_finished")
