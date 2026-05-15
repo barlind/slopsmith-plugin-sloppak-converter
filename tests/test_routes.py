@@ -1101,6 +1101,29 @@ def test_load_fills_worker_mutated_key_defaults(plugin_routes, tmp_path):
         assert key in job, f"loaded job must have {key} pre-populated"
 
 
+def test_load_default_lists_are_per_job_not_shared(plugin_routes, tmp_path):
+    """Mutable defaults (result_stems) must be a fresh instance per job
+    so mutating one job's list does not leak into other backfilled jobs."""
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    (dlc / "sloppak_converter_jobs.json").write_text(json.dumps({
+        "jobs": [
+            {"id": "a", "filename": "a.psarc", "state": "queued", "split": False},
+            {"id": "b", "filename": "b.psarc", "state": "queued", "split": False},
+        ]
+    }))
+
+    routes2 = _reload_routes_module()
+    app2 = _build_app_with_dlc(routes2, dlc)
+    # Mutate one job's list directly through the live dict, then check
+    # the other was unaffected.
+    routes2._jobs["a"]["result_stems"].append("stem_from_a")
+    assert routes2._jobs["b"]["result_stems"] == [], (
+        "result_stems must be a per-job list, not a shared instance"
+    )
+    assert routes2._jobs["a"]["result_stems"] is not routes2._jobs["b"]["result_stems"]
+
+
 def test_duplicate_setup_does_not_reload_jobs_while_worker_running(
     plugin_routes, tmp_path
 ):

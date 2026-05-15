@@ -283,13 +283,18 @@ def _load_jobs_from_disk() -> None:
     # If a persisted row is missing any of these, the worker would
     # *add* the key on retry — re-introducing the concurrent-mutation
     # hazard the snapshot path in `_save_jobs()` is built to avoid.
-    # `setdefault` them so the worker only ever mutates existing values.
+    # Backfill them so the worker only ever mutates existing values.
+    # Each entry is `(key, factory)` rather than `(key, value)` so
+    # mutable defaults (the `result_stems` list) get a fresh instance
+    # per job — a literal `[]` shared via `setdefault` would let any
+    # in-place mutation on one job's list bleed into every other
+    # backfilled job.
     _WORKER_MUTATED_DEFAULTS = (
-        ("output_path", ""),
-        ("demucs_skipped", False),
-        ("result_stems", []),
-        ("result_stem_count", 0),
-        ("result_size", 0),
+        ("output_path", lambda: ""),
+        ("demucs_skipped", lambda: False),
+        ("result_stems", list),
+        ("result_stem_count", lambda: 0),
+        ("result_size", lambda: 0),
     )
     for job in jobs:
         if not isinstance(job, dict):
@@ -311,8 +316,9 @@ def _load_jobs_from_disk() -> None:
         # before result_* pre-init landed). Without this, retry of a
         # loaded job would have the worker thread *add* these keys
         # mid-conversion, racing concurrent `_save_jobs()` calls.
-        for key, default in _WORKER_MUTATED_DEFAULTS:
-            job.setdefault(key, default)
+        for key, factory in _WORKER_MUTATED_DEFAULTS:
+            if key not in job:
+                job[key] = factory()
         if state == "running":
             # The worker that owned this job died with the previous
             # process. Reset transient run-state so the new worker
