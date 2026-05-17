@@ -15,6 +15,7 @@ A plugin for [Slopsmith](https://github.com/byrongamatos/slopsmith) that convert
 - **Live progress over WebSocket** — every connected tab sees the same job state in real time
 - **Automatic library refresh on completion** — the new `.sloppak` appears in the library grid without a manual rescan
 - **Optional Demucs stem splitting** — splits the mixed audio into guitar / bass / drums / vocals / piano / other using `htdemucs_6s`. Falls back to a single-stem sloppak if Demucs isn't installed.
+- **Stem metadata in manifests** — split sloppaks record `stem_separation.engine` and `stem_separation.model` so artifacts can be compared or cached by the separation model that produced them.
 - **Output isolation** — generated sloppaks land in `DLC_DIR/sloppak/` so they stay separate from your source CDLC
 
 ## Installation
@@ -62,7 +63,7 @@ The worker runs the actual conversion in a thread-pool executor and pushes progr
 1. **Extract** — unpack the PSARC, parse arrangements, decode audio
 2. **Convert** — WEM → OGG via `vgmstream-cli` → `ffmpeg libvorbis`
 3. **Write** — manifest.yaml, arrangements/*.json, lyrics.json, cover.jpg, stems/full.ogg
-4. **Split** (optional) — shell out to `python -m demucs -n htdemucs_6s` and repackage the 6 split stems, removing `full.ogg`
+4. **Split** (optional) — shell out to `python -m demucs -n htdemucs_6s`, repackage the 6 split stems, remove `full.ogg`, and stamp `stem_separation: {engine: demucs, model: htdemucs_6s}` into the manifest
 5. **Pack** — zip the directory (or emit directory form) into `DLC_DIR/sloppak/<name>.sloppak`
 
 ### Frontend (`screen.js`)
@@ -75,6 +76,7 @@ Injects a Convert button into every library card via a `MutationObserver` that c
 - **GPU-accelerated alternative** — for faster stem splitting, you can use the standalone [Slopsmith Demucs Server](https://github.com/byrongamatos/slopsmith-demucs-server) which runs on a separate machine with a CUDA GPU. It provides GPU-accelerated source separation via a REST API and also supports lyrics alignment via Whisper.
 - **Fallback** — if Demucs fails to import at runtime (e.g. install still in progress), the plugin reports `demucs_available: false` in its snapshot and the Convert button falls back to producing a single-stem sloppak with a visible warning. The user can re-run the job later once Demucs is available.
 - **Model choice** — `htdemucs_6s` is the 6-source variant that includes guitar and piano as distinct outputs, which is what guitar-focused Slopsmith users want. Swap it by editing `split_sloppak_stems(..., model="...")`.
+- **Manifest metadata** — successful split jobs add a top-level `stem_separation` block to `manifest.yaml` with `engine: demucs` and the exact model used. Non-split sloppaks omit this key.
 
 ## Requirements
 

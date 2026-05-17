@@ -23,12 +23,15 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import time
 import traceback
 import uuid
+import zipfile
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+import yaml
 
 # lib/ is already on sys.path via server.py, but be defensive for reload cases.
 _LIB = Path(__file__).resolve().parents[2] / "lib"
@@ -110,6 +113,9 @@ def _cleanup_stale_torchcodec() -> None:
 _cleanup_stale_torchcodec()
 
 
+_DEMUCS_SPLIT_MODEL = "htdemucs_6s"
+
+
 # ── Check demucs availability at module load ─────────────────────────────────
 
 if not demucs_available():
@@ -168,6 +174,68 @@ def _sloppak_already_exists(dlc_root: Path, psarc_filename: str) -> bool:
     `_jobs[].output_path` is wiped by `clear_finished` and lost across
     restarts, so a job-state lookup would miss legitimate previous work."""
     return (dlc_root / "sloppak" / f"{_stem_for_psarc(psarc_filename)}.sloppak").exists()
+
+
+def _stem_separation_metadata(model: str) -> dict[str, str]:
+    return {
+        "engine": "demucs",
+        "model": model,
+    }
+
+
+def _stamp_stem_separation_metadata(sloppak_path: Path, metadata: dict[str, str]) -> None:
+    """Write stem separation metadata into manifest.yaml.
+
+    Supports both packed .sloppak zip files and directory-form sloppaks so
+    tests and future tooling can use the same helper.
+    """
+    manifest_names = ("manifest.yaml", "manifest.yml")
+    if sloppak_path.is_dir():
+        manifest_path = next((sloppak_path / name for name in manifest_names if (sloppak_path / name).exists()), None)
+        if manifest_path is None:
+            raise FileNotFoundError(f"manifest.yaml not found in {sloppak_path}")
+        data = yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}
+        data["stem_separation"] = dict(metadata)
+        manifest_path.write_text(
+            yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
+            encoding="utf-8",
+        )
+        return
+
+    tmp_name = ""
+    with zipfile.ZipFile(sloppak_path, "r") as src:
+        names = set(src.namelist())
+        manifest_name = next((name for name in manifest_names if name in names), None)
+        if manifest_name is None:
+            raise FileNotFoundError(f"manifest.yaml not found in {sloppak_path}")
+        manifest = yaml.safe_load(src.read(manifest_name).decode("utf-8")) or {}
+        manifest["stem_separation"] = dict(metadata)
+        manifest_bytes = yaml.safe_dump(
+            manifest,
+            sort_keys=False,
+            allow_unicode=True,
+        ).encode("utf-8")
+
+        with tempfile.NamedTemporaryFile(
+            delete=False,
+            dir=sloppak_path.parent,
+            suffix=sloppak_path.suffix or ".sloppak",
+        ) as tmp:
+            tmp_name = tmp.name
+
+        try:
+            with zipfile.ZipFile(tmp_name, "w", compression=zipfile.ZIP_DEFLATED) as dst:
+                for info in src.infolist():
+                    content = manifest_bytes if info.filename == manifest_name else src.read(info.filename)
+                    dst.writestr(info, content)
+            os.replace(tmp_name, sloppak_path)
+        except Exception:
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+            raise
 
 
 # ── Module state ──────────────────────────────────────────────────────────────
@@ -476,8 +544,11 @@ def _run_job_sync(job: dict) -> None:
             def split_cb(f, s, m):
                 # Remap 0..1 onto 0.5..1 so the bar keeps moving.
                 progress_cb(0.5 + 0.5 * f, s, m)
-            split_sloppak_stems(out_path, progress_cb=split_cb,
+            stem_separation = _stem_separation_metadata(_DEMUCS_SPLIT_MODEL)
+            split_sloppak_stems(out_path, model=_DEMUCS_SPLIT_MODEL, progress_cb=split_cb,
                                 base_frac=0.0, span_frac=1.0)
+            _stamp_stem_separation_metadata(out_path, stem_separation)
+            job["stem_separation"] = stem_separation
 
     job["output_path"] = str(out_path)
 

@@ -19,9 +19,11 @@ import importlib
 import json
 import os
 import sys
+import zipfile
 from pathlib import Path
 
 import pytest
+import yaml
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -807,6 +809,73 @@ def _make_touching_convert(monkeypatch, plugin_routes):
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_bytes(b"\x00" * 32)
     monkeypatch.setattr(plugin_routes, "convert_psarc_to_sloppak", _touching)
+
+
+def _make_zip_convert(monkeypatch, plugin_routes, manifest: dict | None = None):
+    """Patch convert_psarc_to_sloppak so it writes a minimal packed sloppak."""
+    def _zip_convert(_psarc_path, out_path, **kwargs):
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        data = manifest or {
+            "title": "Test Song",
+            "artist": "Test Artist",
+            "duration": 1.0,
+            "stems": [{"id": "full", "file": "stems/full.ogg", "default": "on"}],
+            "arrangements": [],
+        }
+        with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("manifest.yaml", yaml.safe_dump(data, sort_keys=False))
+            zf.writestr("stems/full.ogg", b"ogg")
+    monkeypatch.setattr(plugin_routes, "convert_psarc_to_sloppak", _zip_convert)
+
+
+def _read_zip_manifest(path: Path) -> dict:
+    with zipfile.ZipFile(path, "r") as zf:
+        return yaml.safe_load(zf.read("manifest.yaml").decode("utf-8")) or {}
+
+
+# ── stem_separation manifest metadata ────────────────────────────────────────
+
+
+def test_stamp_stem_separation_metadata_updates_packed_manifest(plugin_routes, tmp_path):
+    sloppak_path = tmp_path / "song.sloppak"
+    manifest = {
+        "title": "Song",
+        "artist": "Artist",
+        "duration": 1.0,
+        "stems": [{"id": "guitar", "file": "stems/guitar.ogg", "default": "on"}],
+        "arrangements": [],
+    }
+    with zipfile.ZipFile(sloppak_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("manifest.yaml", yaml.safe_dump(manifest, sort_keys=False))
+        zf.writestr("stems/guitar.ogg", b"audio")
+
+    metadata = {"engine": "demucs", "model": "htdemucs_6s"}
+    plugin_routes._stamp_stem_separation_metadata(sloppak_path, metadata)
+
+    stamped = _read_zip_manifest(sloppak_path)
+    assert stamped["stem_separation"] == metadata
+    with zipfile.ZipFile(sloppak_path, "r") as zf:
+        assert zf.read("stems/guitar.ogg") == b"audio"
+
+
+def test_run_job_sync_stamps_demucs_model_after_split(plugin_routes, monkeypatch, tmp_path):
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    fn = _seed_psarc(dlc, "splitme_p.psarc")
+    _make_zip_convert(monkeypatch, plugin_routes)
+
+    plugin_routes._context = {
+        "get_dlc_dir": lambda: str(dlc),
+        "config_dir": dlc,
+    }
+
+    job = {"id": "test-job-split", "filename": fn, "split": True}
+    plugin_routes._run_job_sync(job)
+
+    expected = {"engine": "demucs", "model": plugin_routes._DEMUCS_SPLIT_MODEL}
+    assert job["stem_separation"] == expected
+    manifest = _read_zip_manifest(Path(job["output_path"]))
+    assert manifest["stem_separation"] == expected
 
 
 def test_run_job_sync_calls_meta_db_put_with_correct_args(
