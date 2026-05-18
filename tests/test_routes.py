@@ -374,6 +374,209 @@ def test_retry_failed_creates_new_job_id(plugin_routes, tmp_path):
     assert plugin_routes._jobs[original_id]["state"] == "error"
 
 
+# ── Settings ────────────────────────────────────────────────────────────────
+
+
+def test_settings_default_and_post_persist(plugin_routes, tmp_path):
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    app = _build_app_with_dlc(plugin_routes, dlc)
+    client = TestClient(app)
+    with client:
+        r = client.get("/api/plugins/sloppak_converter/settings")
+        data = r.json()
+        assert data["demucs_model"] == plugin_routes._DEFAULT_DEMUCS_MODEL
+        assert data["converter_mode"] == plugin_routes._DEFAULT_CONVERTER_MODE
+        assert data["remote_converter_url"] == ""
+        assert data["remote_converter_api_key"] == ""
+        assert data["remote_converter_api_key_configured"] is False
+        ids = [m["id"] for m in data["supported_demucs_models"]]
+        assert "htdemucs_ft" in ids
+
+        r = client.post("/api/plugins/sloppak_converter/settings",
+                        json={"demucs_model": "htdemucs_ft"})
+        assert r.status_code == 200
+        assert r.json()["demucs_model"] == "htdemucs_ft"
+
+        r = client.get("/api/plugins/sloppak_converter/settings")
+        assert r.json()["demucs_model"] == "htdemucs_ft"
+
+    settings_file = dlc / "sloppak_converter_settings.json"
+    assert json.loads(settings_file.read_text())["demucs_model"] == "htdemucs_ft"
+
+
+def test_settings_remote_converter_persist(plugin_routes, tmp_path):
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    app = _build_app_with_dlc(plugin_routes, dlc)
+    client = TestClient(app)
+    with client:
+        r = client.post("/api/plugins/sloppak_converter/settings", json={
+            "demucs_model": "htdemucs_6s",
+            "converter_mode": "remote",
+            "remote_converter_url": "http://127.0.0.1:7865/",
+            "remote_converter_api_key": "secret",
+        })
+        assert r.status_code == 200
+        data = r.json()
+        assert data["converter_mode"] == "remote"
+        assert data["remote_converter_url"] == "http://127.0.0.1:7865"
+        assert data["remote_converter_api_key"] == ""
+        assert data["remote_converter_api_key_configured"] is True
+
+    settings = json.loads((dlc / "sloppak_converter_settings.json").read_text())
+    assert settings["converter_mode"] == "remote"
+    assert settings["remote_converter_url"] == "http://127.0.0.1:7865"
+    assert settings["remote_converter_api_key"] == "secret"
+
+    with TestClient(app) as client:
+        r = client.post("/api/plugins/sloppak_converter/settings", json={
+            "demucs_model": "htdemucs_ft",
+            "converter_mode": "remote",
+            "remote_converter_url": "http://127.0.0.1:7866",
+        })
+        assert r.status_code == 200
+    settings = json.loads((dlc / "sloppak_converter_settings.json").read_text())
+    assert settings["remote_converter_url"] == "http://127.0.0.1:7866"
+    assert settings["remote_converter_api_key"] == "secret"
+
+
+def test_settings_reject_invalid_model(plugin_routes, tmp_path):
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    app = _build_app_with_dlc(plugin_routes, dlc)
+    client = TestClient(app)
+    with client:
+        r = client.post("/api/plugins/sloppak_converter/settings",
+                        json={"demucs_model": "not-a-real-model"})
+        assert r.status_code == 422
+        r = client.get("/api/plugins/sloppak_converter/settings")
+        assert r.json()["demucs_model"] == plugin_routes._DEFAULT_DEMUCS_MODEL
+
+
+def test_settings_reject_remote_without_url(plugin_routes, tmp_path):
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    app = _build_app_with_dlc(plugin_routes, dlc)
+    client = TestClient(app)
+    with client:
+        r = client.post("/api/plugins/sloppak_converter/settings", json={
+            "demucs_model": "htdemucs_6s",
+            "converter_mode": "remote",
+            "remote_converter_url": "",
+        })
+        assert r.status_code == 422
+
+
+def test_enqueue_captures_configured_demucs_model(plugin_routes, tmp_path):
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    fn = _seed_psarc(dlc, "model_p.psarc")
+    app = _build_app_with_dlc(plugin_routes, dlc)
+    client = TestClient(app)
+    with client:
+        client.post("/api/plugins/sloppak_converter/settings",
+                    json={"demucs_model": "mdx_extra"})
+        r = client.post("/api/plugins/sloppak_converter/enqueue_bulk",
+                        json={"filenames": [fn], "split": True})
+    job_id = r.json()["enqueued"][0]["job_id"]
+    assert plugin_routes._jobs[job_id]["demucs_model"] == "mdx_extra"
+    assert plugin_routes._jobs[job_id]["stem_separation"] is None
+
+
+def test_enqueue_captures_remote_converter_settings(plugin_routes, tmp_path):
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    fn = _seed_psarc(dlc, "remote_p.psarc")
+    app = _build_app_with_dlc(plugin_routes, dlc)
+    client = TestClient(app)
+    with client:
+        client.post("/api/plugins/sloppak_converter/settings", json={
+            "demucs_model": "htdemucs_ft",
+            "converter_mode": "remote",
+            "remote_converter_url": "http://127.0.0.1:7865/",
+        })
+        r = client.post("/api/plugins/sloppak_converter/enqueue_bulk",
+                        json={"filenames": [fn], "split": True})
+    job_id = r.json()["enqueued"][0]["job_id"]
+    assert plugin_routes._jobs[job_id]["converter_mode"] == "remote"
+    assert plugin_routes._jobs[job_id]["remote_converter_url"] == "http://127.0.0.1:7865"
+    assert plugin_routes._jobs[job_id]["demucs_model"] == "htdemucs_ft"
+
+
+def test_remote_converter_worker_downloads_sloppak(plugin_routes, monkeypatch, tmp_path):
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    fn = _seed_psarc(dlc, "remote_p.psarc")
+    app = _build_app_with_dlc(plugin_routes, dlc)
+    client = TestClient(app)
+
+    calls = []
+
+    class _Response:
+        def __init__(self, data=None, content=b"", status_code=200):
+            self._data = data or {}
+            self._content = content
+            self.status_code = status_code
+            self.text = json.dumps(self._data)
+
+        def json(self):
+            return self._data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def iter_content(self, chunk_size=1024):
+            yield self._content
+
+    class _Requests:
+        @staticmethod
+        def post(url, **kwargs):
+            calls.append(("post", url, kwargs.get("params"), kwargs.get("headers")))
+            return _Response({"status": "processing", "job_id": "remote1", "progress": 10})
+
+        @staticmethod
+        def get(url, **kwargs):
+            calls.append(("get", url, None, kwargs.get("headers")))
+            if url.endswith("/convert/jobs/remote1"):
+                return _Response({
+                    "status": "complete",
+                    "job_id": "remote1",
+                    "progress": 100,
+                    "sloppak": {"url": "/convert/download/remote1", "size": 10},
+                    "stem_separation": {"engine": "demucs", "model": "htdemucs_ft"},
+                })
+            return _Response(content=b"remote-zip")
+
+    monkeypatch.setitem(sys.modules, "requests", _Requests)
+    monkeypatch.setattr(plugin_routes, "convert_psarc_to_sloppak", lambda *a, **k: (_ for _ in ()).throw(AssertionError("local converter called")))
+
+    with client:
+        client.post("/api/plugins/sloppak_converter/settings", json={
+            "demucs_model": "htdemucs_ft",
+            "converter_mode": "remote",
+            "remote_converter_url": "http://127.0.0.1:7865",
+            "remote_converter_api_key": "secret",
+        })
+        r = client.post("/api/plugins/sloppak_converter/enqueue_bulk",
+                        json={"filenames": [fn], "split": True})
+        job_id = r.json()["enqueued"][0]["job_id"]
+        job = plugin_routes._jobs[job_id]
+        plugin_routes._loop = None
+        plugin_routes._run_job_sync(job)
+
+    out_path = dlc / "sloppak" / "remote.sloppak"
+    assert out_path.read_bytes() == b"remote-zip"
+    assert job["remote_job_id"] == "remote1"
+    assert job["stem_separation"] == {"engine": "demucs", "model": "htdemucs_ft"}
+    assert calls[0][0] == "post"
+    assert calls[0][2] == {"split": "true", "model": "htdemucs_ft"}
+    assert calls[0][3] == {"X-API-Key": "secret"}
+
+
 # ── Clear-finished ───────────────────────────────────────────────────────────
 
 
@@ -547,7 +750,9 @@ def test_retry_failed_uses_most_recent_settings(plugin_routes, tmp_path):
         plugin_routes._jobs[first_id]["state"] = "error"
         plugin_routes._jobs[first_id]["created_at"] = 1000
 
-        # Second (newer) failure: split=False
+        # Second (newer) failure: split=False and a different Demucs model.
+        client.post("/api/plugins/sloppak_converter/settings",
+                json={"demucs_model": "htdemucs_ft"})
         client.post("/api/plugins/sloppak_converter/enqueue_bulk",
                     json={"filenames": [fn], "split": False, "reconvert": True})
         remaining_ids = set(plugin_routes._jobs.keys()) - {first_id}
@@ -564,6 +769,7 @@ def test_retry_failed_uses_most_recent_settings(plugin_routes, tmp_path):
     new_id = data["enqueued"][0]["job_id"]
     # The retry job must carry the most recent settings (split=False).
     assert plugin_routes._jobs[new_id]["split"] is False
+    assert plugin_routes._jobs[new_id]["demucs_model"] == "htdemucs_ft"
 
 
 # ── Worker startup ─────────────────────────────────────────────────────────────
@@ -869,10 +1075,24 @@ def test_run_job_sync_stamps_demucs_model_after_split(plugin_routes, monkeypatch
         "config_dir": dlc,
     }
 
-    job = {"id": "test-job-split", "filename": fn, "split": True}
+    split_call = {}
+
+    def _recording_split(_out_path, **kwargs):
+        split_call.update(kwargs)
+
+    monkeypatch.setattr(plugin_routes, "split_sloppak_stems", _recording_split)
+
+    job = {
+        "id": "test-job-split",
+        "filename": fn,
+        "split": True,
+        "demucs_model": "htdemucs_ft",
+        "stem_separation": None,
+    }
     plugin_routes._run_job_sync(job)
 
-    expected = {"engine": "demucs", "model": plugin_routes._DEMUCS_SPLIT_MODEL}
+    expected = {"engine": "demucs", "model": "htdemucs_ft"}
+    assert split_call["model"] == "htdemucs_ft"
     assert job["stem_separation"] == expected
     manifest = _read_zip_manifest(Path(job["output_path"]))
     assert manifest["stem_separation"] == expected
@@ -1165,9 +1385,11 @@ def test_load_fills_worker_mutated_key_defaults(plugin_routes, tmp_path):
     jobs = r.json()["jobs"]
     assert len(jobs) == 1
     job = jobs[0]
-    for key in ("output_path", "demucs_skipped", "result_stems",
-                "result_stem_count", "result_size"):
+    for key in ("output_path", "demucs_skipped", "demucs_model", "stem_separation",
+                "result_stems", "result_stem_count", "result_size"):
         assert key in job, f"loaded job must have {key} pre-populated"
+    assert job["demucs_model"] == routes2._DEFAULT_DEMUCS_MODEL
+    assert job["stem_separation"] is None
 
 
 def test_load_rejects_unsafe_filenames(plugin_routes, tmp_path):

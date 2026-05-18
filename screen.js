@@ -101,6 +101,12 @@
         catch (_) { return el.dataset.play || ''; }
     }
 
+    function isLocalLibraryEntry(el) {
+        // Remote providers now tag entries with data-library-provider.
+        // Only render converter controls when the provider is explicitly local.
+        return (el.dataset.libraryProvider || '').trim() === 'local';
+    }
+
     function isPsarc(filename) {
         return filename.toLowerCase().endsWith('.psarc');
     }
@@ -118,6 +124,7 @@
 
     function injectIntoCard(card) {
         if (card.querySelector('button.sloppak-convert-btn')) return;
+        if (!isLocalLibraryEntry(card)) return;
         const fn = entryFilename(card);
         if (!fn || !isPsarc(fn)) return;
         // Find the card body padding div (same one editBtn sits under).
@@ -128,6 +135,7 @@
 
     function injectIntoRow(row) {
         if (row.querySelector('button.sloppak-convert-btn')) return;
+        if (!isLocalLibraryEntry(row)) return;
         const fn = entryFilename(row);
         if (!fn || !isPsarc(fn)) return;
         // Tree rows are flex containers. The metadata badges (arrange-
@@ -310,6 +318,7 @@
 
     function injectCheckboxIntoCard(card) {
         if (card.querySelector('.sloppak-card-checkbox')) return;
+        if (!isLocalLibraryEntry(card)) return;
         const fn = entryFilename(card);
         if (!fn || !isPsarc(fn)) return;
         ensureBulkStyles();
@@ -334,6 +343,7 @@
 
     function injectCheckboxIntoRow(row) {
         if (row.querySelector('.sloppak-row-checkbox')) return;
+        if (!isLocalLibraryEntry(row)) return;
         const fn = entryFilename(row);
         if (!fn || !isPsarc(fn)) return;
         ensureBulkStyles();

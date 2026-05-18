@@ -1,0 +1,150 @@
+<div class="space-y-4">
+    <div>
+        <label for="sloppak-converter-mode" class="block text-sm font-medium text-gray-400 mb-2">
+            Conversion Mode
+        </label>
+        <select id="sloppak-converter-mode"
+                class="w-full max-w-md bg-dark-700 border border-gray-800 rounded-lg px-3 py-2 text-xs text-gray-300 outline-none"
+                disabled>
+            <option value="local">Local</option>
+            <option value="remote">Remote</option>
+        </select>
+    </div>
+
+    <div>
+        <label for="sloppak-converter-remote-url" class="block text-sm font-medium text-gray-400 mb-2">
+            Remote Converter URL
+        </label>
+        <input id="sloppak-converter-remote-url"
+               type="url"
+               placeholder="http://127.0.0.1:7865"
+               class="w-full max-w-md bg-dark-700 border border-gray-800 rounded-lg px-3 py-2 text-xs text-gray-300 outline-none"
+               disabled>
+    </div>
+
+    <div>
+        <label for="sloppak-converter-remote-api-key" class="block text-sm font-medium text-gray-400 mb-2">
+            Remote API Key
+        </label>
+        <input id="sloppak-converter-remote-api-key"
+               type="password"
+               class="w-full max-w-md bg-dark-700 border border-gray-800 rounded-lg px-3 py-2 text-xs text-gray-300 outline-none"
+               disabled>
+    </div>
+
+    <div>
+        <label for="sloppak-converter-demucs-model" class="block text-sm font-medium text-gray-400 mb-2">
+            Demucs Model
+        </label>
+        <select id="sloppak-converter-demucs-model"
+                class="w-full max-w-md bg-dark-700 border border-gray-800 rounded-lg px-3 py-2 text-xs text-gray-300 outline-none"
+                disabled>
+            <option value="">Loading...</option>
+        </select>
+        <p id="sloppak-converter-settings-status" class="text-[11px] text-gray-500 mt-2" aria-live="polite">
+            Loading
+        </p>
+    </div>
+</div>
+
+<script>
+(function () {
+    const api = '/api/plugins/sloppak_converter/settings';
+    const mode = document.getElementById('sloppak-converter-mode');
+    const remoteUrl = document.getElementById('sloppak-converter-remote-url');
+    const remoteApiKey = document.getElementById('sloppak-converter-remote-api-key');
+    const model = document.getElementById('sloppak-converter-demucs-model');
+    const status = document.getElementById('sloppak-converter-settings-status');
+    if (!mode || !remoteUrl || !remoteApiKey || !model || !status) return;
+
+    const controls = [mode, remoteUrl, remoteApiKey, model];
+
+    function setDisabled(disabled) {
+        for (const control of controls) control.disabled = disabled;
+        const remote = mode.value === 'remote';
+        remoteUrl.disabled = disabled || !remote;
+        remoteApiKey.disabled = disabled || !remote;
+    }
+
+    function setStatus(message, tone) {
+        const color = tone === 'error' ? 'text-red-400' : tone === 'ok' ? 'text-green-400' : 'text-gray-500';
+        status.className = 'text-[11px] mt-2 ' + color;
+        status.textContent = message;
+    }
+
+    function labelFor(entry) {
+        return entry.label ? entry.label + ' (' + entry.id + ')' : entry.id;
+    }
+
+    function payload() {
+        const data = {
+            converter_mode: mode.value || 'local',
+            remote_converter_url: remoteUrl.value.trim(),
+            demucs_model: model.value,
+        };
+        if (remoteApiKey.value.trim()) {
+            data.remote_converter_api_key = remoteApiKey.value.trim();
+        }
+        return data;
+    }
+
+    function setApiKeyPlaceholder(configured) {
+        remoteApiKey.value = '';
+        remoteApiKey.placeholder = configured ? 'Saved; enter a new key to replace' : 'Optional';
+    }
+
+    async function loadSettings() {
+        try {
+            const response = await fetch(api);
+            if (!response.ok) throw new Error('Settings unavailable');
+            const data = await response.json();
+            model.innerHTML = '';
+            for (const entry of data.supported_demucs_models || []) {
+                const option = document.createElement('option');
+                option.value = entry.id;
+                option.textContent = labelFor(entry);
+                if (entry.description) option.title = entry.description;
+                model.appendChild(option);
+            }
+            mode.value = data.converter_mode || data.default_converter_mode || 'local';
+            remoteUrl.value = data.remote_converter_url || '';
+            setApiKeyPlaceholder(!!data.remote_converter_api_key_configured);
+            model.value = data.demucs_model || data.default_demucs_model || '';
+            setDisabled(false);
+            setStatus('Saved', 'ok');
+        } catch (err) {
+            setDisabled(true);
+            setStatus(err && err.message ? err.message : 'Settings unavailable', 'error');
+        }
+    }
+
+    async function saveSettings() {
+        setDisabled(true);
+        setStatus('Saving...', 'muted');
+        try {
+            const response = await fetch(api, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload()),
+            });
+            if (!response.ok) throw new Error('Could not save settings');
+            const data = await response.json();
+            mode.value = data.converter_mode;
+            remoteUrl.value = data.remote_converter_url || '';
+            setApiKeyPlaceholder(!!data.remote_converter_api_key_configured);
+            model.value = data.demucs_model;
+            setStatus('Saved', 'ok');
+        } catch (err) {
+            setStatus(err && err.message ? err.message : 'Could not save settings', 'error');
+        } finally {
+            setDisabled(false);
+        }
+    }
+
+    mode.addEventListener('change', saveSettings);
+    remoteUrl.addEventListener('change', saveSettings);
+    remoteApiKey.addEventListener('change', saveSettings);
+    model.addEventListener('change', saveSettings);
+    loadSettings();
+}());
+</script>

@@ -14,7 +14,9 @@ A plugin for [Slopsmith](https://github.com/byrongamatos/slopsmith) that convert
 - **Serial job queue** — one conversion at a time, so Demucs doesn't fight itself for CPU
 - **Live progress over WebSocket** — every connected tab sees the same job state in real time
 - **Automatic library refresh on completion** — the new `.sloppak` appears in the library grid without a manual rescan
-- **Optional Demucs stem splitting** — splits the mixed audio into guitar / bass / drums / vocals / piano / other using `htdemucs_6s`. Falls back to a single-stem sloppak if Demucs isn't installed.
+- **Optional Demucs stem splitting** — splits the mixed audio into stems using the configured Demucs model. Defaults to `htdemucs_6s` for guitar / piano-aware splits. Falls back to a single-stem sloppak if Demucs isn't installed.
+- **Configurable stem model** — choose `htdemucs_6s`, `htdemucs_ft`, `htdemucs`, or `mdx_extra` from Slopsmith Settings. Each queued job snapshots the selected model so retries and restarts stay deterministic.
+- **Remote conversion mode** — point the plugin at a Slopsmith Demucs Server with `/convert` enabled. Queued PSARCs are uploaded, converted/cached remotely, then downloaded back into `DLC_DIR/sloppak/`.
 - **Stem metadata in manifests** — split sloppaks record `stem_separation.engine` and `stem_separation.model` so artifacts can be compared or cached by the separation model that produced them.
 - **Output isolation** — generated sloppaks land in `DLC_DIR/sloppak/` so they stay separate from your source CDLC
 
@@ -41,6 +43,8 @@ Model weights (~50 MB per model) cache to `/config/torch_cache` so they're not r
 
 Want to tweak the converted output — record your own rhythm take, fix a bad Demucs split, edit metadata or cover art? See [Hand-editing a sloppak](https://github.com/byrongamatos/slopsmith/blob/main/docs/sloppak-hand-editing.md) in the core repo for a step-by-step user guide.
 
+Conversion mode, remote server URL/API key, and stem-splitting model live in **Settings → Sloppak Converter**. Changing mode, URL, or model affects newly queued jobs only; jobs already queued keep the conversion mode, remote URL, and model selected when they were added. The API key is stored in plugin settings and used at execution time, but the settings API does not echo it back after save.
+
 PSARCs whose tuning is not E Standard will convert fine — use the core Retune feature on the original PSARC first if you want to normalize tuning before converting.
 
 ## How it works
@@ -56,17 +60,20 @@ A single-worker asyncio queue:
 - `POST /api/plugins/sloppak_converter/retry_failed` — re-enqueue every error job as a fresh job; old error rows preserved
 - `POST /api/plugins/sloppak_converter/clear_finished` — evict `done | error | cancelled` jobs
 - `POST /api/plugins/sloppak_converter/pause` / `POST .../resume` — gate the worker without losing queued work
+- `GET/POST /api/plugins/sloppak_converter/settings` — read or save conversion mode, remote converter URL/API key, and configured Demucs model
 - `GET  /api/plugins/sloppak_converter/jobs` — current state of all jobs (+ `paused` + `demucs_available`)
 - `DELETE /api/plugins/sloppak_converter/jobs/{id}` — cancel a queued (not running) job
 - `WS  /ws/plugins/sloppak_converter/events` — snapshot on connect plus live `job_update` and `queue_state` broadcasts
 
-The worker runs the actual conversion in a thread-pool executor and pushes progress updates via `loop.call_soon_threadsafe`, so the asyncio loop stays responsive. The conversion pipeline itself lives in the Slopsmith core repo at `lib/sloppak_convert.py`:
+The worker runs the actual conversion in a thread-pool executor and pushes progress updates via `loop.call_soon_threadsafe`, so the asyncio loop stays responsive. In local mode, the conversion pipeline itself lives in the Slopsmith core repo at `lib/sloppak_convert.py`:
 
 1. **Extract** — unpack the PSARC, parse arrangements, decode audio
 2. **Convert** — WEM → OGG via `vgmstream-cli` → `ffmpeg libvorbis`
 3. **Write** — manifest.yaml, arrangements/*.json, lyrics.json, cover.jpg, stems/full.ogg
-4. **Split** (optional) — shell out to `python -m demucs -n htdemucs_6s`, repackage the 6 split stems, remove `full.ogg`, and stamp `stem_separation: {engine: demucs, model: htdemucs_6s}` into the manifest
+4. **Split** (optional) — shell out to `python -m demucs -n <configured model>`, repackage the split stems, remove `full.ogg`, and stamp `stem_separation: {engine: demucs, model: <configured model>}` into the manifest
 5. **Pack** — zip the directory (or emit directory form) into `DLC_DIR/sloppak/<name>.sloppak`
+
+In remote mode, the worker uploads the PSARC to `POST <remote>/convert?split=<bool>&model=<model>`, polls `GET <remote>/convert/jobs/<job_id>`, downloads the completed `.sloppak`, and then indexes it in the local library exactly like a local conversion. The remote server owns artifact caching; the plugin keeps the local queue UI and output placement.
 
 ### Frontend (`screen.js`)
 
@@ -77,7 +84,7 @@ Injects a Convert button into every library card via a `MutationObserver` that c
 - **CPU-only by default** — the bundled requirements use the pytorch CPU wheel index. A 3–4 minute track takes roughly a minute to split on a modern 8-core CPU.
 - **GPU-accelerated alternative** — for faster stem splitting, you can use the standalone [Slopsmith Demucs Server](https://github.com/byrongamatos/slopsmith-demucs-server) which runs on a separate machine with a CUDA GPU. It provides GPU-accelerated source separation via a REST API and also supports lyrics alignment via Whisper.
 - **Fallback** — if Demucs fails to import at runtime (e.g. install still in progress), the plugin reports `demucs_available: false` in its snapshot and the Convert button falls back to producing a single-stem sloppak with a visible warning. The user can re-run the job later once Demucs is available.
-- **Model choice** — `htdemucs_6s` is the 6-source variant that includes guitar and piano as distinct outputs, which is what guitar-focused Slopsmith users want. Swap it by editing `split_sloppak_stems(..., model="...")`.
+- **Model choice** — `htdemucs_6s` is the default 6-source variant that includes guitar and piano as distinct outputs, which is what guitar-focused Slopsmith users want. `htdemucs_ft`, `htdemucs`, and `mdx_extra` are available from the plugin settings panel for four-stem workflows or comparison runs.
 - **Manifest metadata** — successful split jobs add a top-level `stem_separation` block to `manifest.yaml` with `engine: demucs` and the exact model used. Non-split sloppaks omit this key.
 
 ## Requirements

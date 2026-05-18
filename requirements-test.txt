@@ -3,3 +3,4 @@ fastapi
 httpx
 pyyaml
 pycryptodome
+requests>=2.31.0

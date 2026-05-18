@@ -1,10 +1,14 @@
 {
   "id": "sloppak_converter",
   "name": "Sloppak Converter",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "private": false,
   "routes": "routes.py",
   "script": "screen.js",
   "screen": "queue.html",
-  "nav": { "label": "Conversions", "screen": "plugin-sloppak_converter" }
+  "nav": { "label": "Conversions", "screen": "plugin-sloppak_converter" },
+  "settings": {
+    "html": "settings.html",
+    "server_files": ["sloppak_converter_settings.json"]
+  }
 }

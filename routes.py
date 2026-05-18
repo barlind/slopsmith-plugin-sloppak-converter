@@ -9,6 +9,8 @@ Exposes a single-worker background job queue over REST + WebSocket:
     POST /api/plugins/sloppak_converter/cancel_queued
     POST /api/plugins/sloppak_converter/retry_failed
     POST /api/plugins/sloppak_converter/clear_finished
+    GET  /api/plugins/sloppak_converter/settings
+    POST /api/plugins/sloppak_converter/settings
     DELETE /api/plugins/sloppak_converter/jobs/{job_id}
     WS   /ws/plugins/sloppak_converter/events
 
@@ -26,6 +28,7 @@ import sys
 import tempfile
 import time
 import traceback
+import urllib.parse
 import uuid
 import zipfile
 from pathlib import Path
@@ -113,7 +116,149 @@ def _cleanup_stale_torchcodec() -> None:
 _cleanup_stale_torchcodec()
 
 
-_DEMUCS_SPLIT_MODEL = "htdemucs_6s"
+_DEFAULT_DEMUCS_MODEL = "htdemucs_6s"
+_DEMUCS_SPLIT_MODEL = _DEFAULT_DEMUCS_MODEL
+_DEFAULT_CONVERTER_MODE = "local"
+_SUPPORTED_CONVERTER_MODES = ("local", "remote")
+_SETTINGS_FILENAME = "sloppak_converter_settings.json"
+_SUPPORTED_DEMUCS_MODELS = (
+    {
+        "id": "htdemucs_6s",
+        "label": "HTDemucs 6-source",
+        "description": "Guitar, piano, bass, drums, vocals, and other stems.",
+    },
+    {
+        "id": "htdemucs_ft",
+        "label": "HTDemucs fine-tuned",
+        "description": "Four-stem fine-tuned model with strong general separation.",
+    },
+    {
+        "id": "htdemucs",
+        "label": "HTDemucs",
+        "description": "Four-stem default model with faster first-run downloads.",
+    },
+    {
+        "id": "mdx_extra",
+        "label": "MDX Extra",
+        "description": "Four-stem MDX model with alternate separation character.",
+    },
+)
+_SUPPORTED_DEMUCS_MODEL_IDS = tuple(m["id"] for m in _SUPPORTED_DEMUCS_MODELS)
+
+
+def _settings_file() -> Path | None:
+    config_dir = _context.get("config_dir")
+    if not config_dir:
+        return None
+    return Path(config_dir) / _SETTINGS_FILENAME
+
+
+def _normalize_demucs_model(value) -> str | None:
+    if not isinstance(value, str):
+        return None
+    model = value.strip()
+    return model if model in _SUPPORTED_DEMUCS_MODEL_IDS else None
+
+
+def _normalize_converter_mode(value) -> str | None:
+    if not isinstance(value, str):
+        return None
+    mode = value.strip().lower()
+    return mode if mode in _SUPPORTED_CONVERTER_MODES else None
+
+
+def _normalize_remote_converter_url(value) -> str:
+    if not isinstance(value, str):
+        return ""
+    url = value.strip().rstrip("/")
+    if not url:
+        return ""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return ""
+    return url
+
+
+def _load_settings() -> dict[str, str]:
+    model = _DEFAULT_DEMUCS_MODEL
+    converter_mode = _DEFAULT_CONVERTER_MODE
+    remote_converter_url = ""
+    remote_converter_api_key = ""
+    path = _settings_file()
+    if path is not None and path.exists():
+        try:
+            with path.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                model = _normalize_demucs_model(data.get("demucs_model")) or model
+                converter_mode = _normalize_converter_mode(data.get("converter_mode")) or converter_mode
+                remote_converter_url = _normalize_remote_converter_url(data.get("remote_converter_url"))
+                api_key = data.get("remote_converter_api_key")
+                remote_converter_api_key = api_key.strip() if isinstance(api_key, str) else ""
+        except Exception as e:
+            print(f"[sloppak_converter] failed to read settings at {path}: {e}")
+    if converter_mode == "remote" and not remote_converter_url:
+        converter_mode = _DEFAULT_CONVERTER_MODE
+    return {
+        "demucs_model": model,
+        "converter_mode": converter_mode,
+        "remote_converter_url": remote_converter_url,
+        "remote_converter_api_key": remote_converter_api_key,
+    }
+
+
+def _settings_payload(settings: dict[str, str] | None = None) -> dict:
+    settings = settings or _load_settings()
+    return {
+        "demucs_model": settings.get("demucs_model") or _DEFAULT_DEMUCS_MODEL,
+        "default_demucs_model": _DEFAULT_DEMUCS_MODEL,
+        "supported_demucs_models": [dict(model) for model in _SUPPORTED_DEMUCS_MODELS],
+        "converter_mode": settings.get("converter_mode") or _DEFAULT_CONVERTER_MODE,
+        "default_converter_mode": _DEFAULT_CONVERTER_MODE,
+        "supported_converter_modes": list(_SUPPORTED_CONVERTER_MODES),
+        "remote_converter_url": settings.get("remote_converter_url") or "",
+        "remote_converter_api_key": "",
+        "remote_converter_api_key_configured": bool(settings.get("remote_converter_api_key")),
+    }
+
+
+def _save_settings(settings: dict[str, str]) -> None:
+    path = _settings_file()
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        with tmp.open("w", encoding="utf-8") as f:
+            json.dump({
+                "demucs_model": settings["demucs_model"],
+                "converter_mode": settings["converter_mode"],
+                "remote_converter_url": settings["remote_converter_url"],
+                "remote_converter_api_key": settings.get("remote_converter_api_key", ""),
+            }, f)
+        os.replace(tmp, path)
+    except Exception as e:
+        print(f"[sloppak_converter] failed to persist settings: {e}")
+
+
+def _current_demucs_model() -> str:
+    return _load_settings()["demucs_model"]
+
+
+def _current_remote_converter_api_key() -> str:
+    return _load_settings().get("remote_converter_api_key", "")
+
+
+def _job_demucs_model(job: dict) -> str:
+    return _normalize_demucs_model(job.get("demucs_model")) or _DEFAULT_DEMUCS_MODEL
+
+
+def _job_converter_mode(job: dict) -> str:
+    return _normalize_converter_mode(job.get("converter_mode")) or _DEFAULT_CONVERTER_MODE
+
+
+def _job_remote_converter_url(job: dict) -> str:
+    return _normalize_remote_converter_url(job.get("remote_converter_url"))
 
 
 # ── Check demucs availability at module load ─────────────────────────────────
@@ -174,6 +319,14 @@ def _sloppak_already_exists(dlc_root: Path, psarc_filename: str) -> bool:
     `_jobs[].output_path` is wiped by `clear_finished` and lost across
     restarts, so a job-state lookup would miss legitimate previous work."""
     return (dlc_root / "sloppak" / f"{_stem_for_psarc(psarc_filename)}.sloppak").exists()
+
+
+def _coerce_path(value) -> Path | None:
+    if isinstance(value, Path):
+        return value
+    if isinstance(value, (str, os.PathLike)):
+        return Path(value)
+    return None
 
 
 def _stem_separation_metadata(model: str) -> dict[str, str]:
@@ -386,6 +539,11 @@ def _load_jobs_from_disk() -> None:
     _WORKER_MUTATED_DEFAULTS = (
         ("output_path", lambda: ""),
         ("demucs_skipped", lambda: False),
+        ("demucs_model", lambda: _DEFAULT_DEMUCS_MODEL),
+        ("converter_mode", lambda: _DEFAULT_CONVERTER_MODE),
+        ("remote_converter_url", lambda: ""),
+        ("remote_job_id", lambda: ""),
+        ("stem_separation", lambda: None),
         ("result_stems", list),
         ("result_stem_count", lambda: 0),
         ("result_size", lambda: 0),
@@ -421,6 +579,9 @@ def _load_jobs_from_disk() -> None:
         for key, factory in _WORKER_MUTATED_DEFAULTS:
             if key not in job:
                 job[key] = factory()
+        job["demucs_model"] = _job_demucs_model(job)
+        job["converter_mode"] = _job_converter_mode(job)
+        job["remote_converter_url"] = _job_remote_converter_url(job)
         if state == "running":
             # The worker that owned this job died with the previous
             # process. Reset transient run-state so the new worker
@@ -505,18 +666,130 @@ def _make_progress_cb(job_id: str):
 
 # ── Worker ────────────────────────────────────────────────────────────────────
 
+def _remote_converter_headers() -> dict[str, str]:
+    api_key = _current_remote_converter_api_key()
+    return {"X-API-Key": api_key} if api_key else {}
+
+
+def _remote_converter_endpoint(remote_url: str, path: str) -> str:
+    return f"{remote_url.rstrip('/')}/{path.lstrip('/')}"
+
+
+def _remote_json(response, context: str) -> dict:
+    try:
+        data = response.json()
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"Remote converter {context} returned non-JSON response") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"Remote converter {context} returned unexpected response")
+    return data
+
+
+def _download_remote_sloppak(remote_url: str, sloppak: dict, out_path: Path) -> None:
+    import requests
+
+    url = sloppak.get("url") if isinstance(sloppak, dict) else ""
+    if not isinstance(url, str) or not url:
+        raise RuntimeError("Remote converter completed without a sloppak download URL")
+    if url.startswith("/"):
+        url = _remote_converter_endpoint(remote_url, url)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_suffix(out_path.suffix + ".tmp")
+    with requests.get(url, headers=_remote_converter_headers(), timeout=120, stream=True) as response:
+        if response.status_code != 200:
+            raise RuntimeError(f"Remote sloppak download failed: HTTP {response.status_code} {response.text[:300]}")
+        with tmp.open("wb") as f:
+            for chunk in response.iter_content(chunk_size=1024 * 1024):
+                if chunk:
+                    f.write(chunk)
+    tmp.replace(out_path)
+
+
+def _run_remote_conversion(
+    job: dict,
+    psarc_path: Path,
+    out_path: Path,
+    split: bool,
+    demucs_model: str,
+    remote_url: str,
+    progress_cb,
+) -> None:
+    import requests
+
+    if not remote_url:
+        raise RuntimeError("Remote converter is not configured")
+
+    progress_cb(0.02, "uploading", "Uploading to remote converter")
+    with psarc_path.open("rb") as f:
+        response = requests.post(
+            _remote_converter_endpoint(remote_url, "/convert"),
+            files={"file": (psarc_path.name, f, "application/octet-stream")},
+            params={"split": str(bool(split)).lower(), "model": demucs_model},
+            headers=_remote_converter_headers(),
+            timeout=120,
+        )
+    if response.status_code != 200:
+        raise RuntimeError(f"Remote converter enqueue failed: HTTP {response.status_code} {response.text[:500]}")
+
+    data = _remote_json(response, "enqueue")
+    remote_job_id = data.get("job_id")
+    if isinstance(remote_job_id, str):
+        job["remote_job_id"] = remote_job_id
+
+    for _ in range(720):
+        status = data.get("status")
+        if status == "complete" and isinstance(data.get("sloppak"), dict):
+            job["stem_separation"] = data.get("stem_separation") or None
+            _download_remote_sloppak(remote_url, data["sloppak"], out_path)
+            progress_cb(1.0, "done", "Downloaded remote sloppak")
+            return
+        if status == "failed":
+            raise RuntimeError(f"Remote converter job failed: {data.get('error') or 'unknown error'}")
+
+        progress = data.get("progress")
+        try:
+            progress_float = max(0.05, min(0.95, float(progress) / 100.0))
+        except (TypeError, ValueError):
+            progress_float = 0.1
+        progress_cb(
+            progress_float,
+            str(data.get("stage") or "remote"),
+            str(data.get("message") or "Waiting for remote converter"),
+        )
+
+        if not remote_job_id:
+            raise RuntimeError("Remote converter did not return a job_id")
+        time.sleep(5)
+        response = requests.get(
+            _remote_converter_endpoint(remote_url, f"/convert/jobs/{remote_job_id}"),
+            headers=_remote_converter_headers(),
+            timeout=30,
+        )
+        if response.status_code != 200:
+            raise RuntimeError(f"Remote converter poll failed: HTTP {response.status_code} {response.text[:300]}")
+        data = _remote_json(response, "poll")
+
+    raise RuntimeError("Remote converter job timed out")
+
+
 def _run_job_sync(job: dict) -> None:
     """Synchronous body of one conversion job — runs in the thread pool."""
     filename = job["filename"]
     split = bool(job.get("split", False))
+    demucs_model = _job_demucs_model(job)
+    converter_mode = _job_converter_mode(job)
+    remote_converter_url = _job_remote_converter_url(job)
+    job["demucs_model"] = demucs_model
+    job["converter_mode"] = converter_mode
+    job["remote_converter_url"] = remote_converter_url
+    if "stem_separation" not in job:
+        job["stem_separation"] = None
 
     get_dlc = _context.get("get_dlc_dir")
-    dlc_raw = get_dlc() if callable(get_dlc) else None
-    if not dlc_raw:
+    dlc_root = _coerce_path(get_dlc() if callable(get_dlc) else None)
+    if dlc_root is None:
         raise RuntimeError("DLC folder is not configured")
-    # Coerce to Path so callers passing str (e.g. test stubs, or future host
-    # implementations) work the same as the canonical Path-returning shape.
-    dlc_root: Path = Path(dlc_raw)
 
     psarc_path = dlc_root / filename
     if not psarc_path.exists():
@@ -529,26 +802,37 @@ def _run_job_sync(job: dict) -> None:
     out_path = out_dir / f"{stem}.sloppak"
 
     progress_cb = _make_progress_cb(job["id"])
-    convert_psarc_to_sloppak(psarc_path, out_path, as_dir=False, progress_cb=progress_cb)
+    if converter_mode == "remote":
+        _run_remote_conversion(
+            job,
+            psarc_path,
+            out_path,
+            split,
+            demucs_model,
+            remote_converter_url,
+            progress_cb,
+        )
+    else:
+        convert_psarc_to_sloppak(psarc_path, out_path, as_dir=False, progress_cb=progress_cb)
 
-    if split:
-        if not _split_available():
-            progress_cb(0.9, "packing",
-                        "Demucs not installed and no demucs server configured "
-                        "— skipped stem split. Set Settings → Demucs Server "
-                        "or install demucs locally to enable splitting.")
-            job["demucs_skipped"] = True
-        else:
-            # Split takes up the second half of the progress bar conceptually,
-            # but the CLI call is opaque so we just emit stage updates.
-            def split_cb(f, s, m):
-                # Remap 0..1 onto 0.5..1 so the bar keeps moving.
-                progress_cb(0.5 + 0.5 * f, s, m)
-            stem_separation = _stem_separation_metadata(_DEMUCS_SPLIT_MODEL)
-            split_sloppak_stems(out_path, model=_DEMUCS_SPLIT_MODEL, progress_cb=split_cb,
-                                base_frac=0.0, span_frac=1.0)
-            _stamp_stem_separation_metadata(out_path, stem_separation)
-            job["stem_separation"] = stem_separation
+        if split:
+            if not _split_available():
+                progress_cb(0.9, "packing",
+                            "Demucs not installed and no demucs server configured "
+                            "— skipped stem split. Set Settings → Demucs Server "
+                            "or install demucs locally to enable splitting.")
+                job["demucs_skipped"] = True
+            else:
+                # Split takes up the second half of the progress bar conceptually,
+                # but the CLI call is opaque so we just emit stage updates.
+                def split_cb(f, s, m):
+                    # Remap 0..1 onto 0.5..1 so the bar keeps moving.
+                    progress_cb(0.5 + 0.5 * f, s, m)
+                stem_separation = _stem_separation_metadata(demucs_model)
+                split_sloppak_stems(out_path, model=demucs_model, progress_cb=split_cb,
+                                    base_frac=0.0, span_frac=1.0)
+                _stamp_stem_separation_metadata(out_path, stem_separation)
+                job["stem_separation"] = stem_separation
 
     job["output_path"] = str(out_path)
 
@@ -579,7 +863,9 @@ def _run_job_sync(job: dict) -> None:
         extract_meta = _context.get("extract_meta")
         get_dlc_dir = _context.get("get_dlc_dir")
         if meta_db and extract_meta and get_dlc_dir and out_path.exists():
-            dlc_dir = Path(get_dlc_dir())
+            dlc_dir = _coerce_path(get_dlc_dir())
+            if dlc_dir is None:
+                return
             try:
                 rel = out_path.relative_to(dlc_dir).as_posix()
             except ValueError:
@@ -715,8 +1001,55 @@ def setup(app: FastAPI, context: dict) -> None:
             return {"skipped": True, "reason": "already_converted"}
         return {"meta": _meta_for(filename)}
 
+    @app.get("/api/plugins/sloppak_converter/settings")
+    async def get_settings():
+        return _settings_payload()
+
+    @app.post("/api/plugins/sloppak_converter/settings")
+    async def save_settings(data: dict):
+        current = _load_settings()
+        model = _normalize_demucs_model(data.get("demucs_model") if isinstance(data, dict) else None)
+        if model is None:
+            raise HTTPException(
+                status_code=422,
+                detail=f"demucs_model must be one of: {', '.join(_SUPPORTED_DEMUCS_MODEL_IDS)}",
+            )
+        raw_mode = data.get("converter_mode") if isinstance(data, dict) else None
+        mode = current["converter_mode"] if raw_mode is None else _normalize_converter_mode(raw_mode)
+        if mode is None:
+            raise HTTPException(
+                status_code=422,
+                detail=f"converter_mode must be one of: {', '.join(_SUPPORTED_CONVERTER_MODES)}",
+            )
+        raw_remote_url = data.get("remote_converter_url") if isinstance(data, dict) else None
+        remote_url = (
+            current["remote_converter_url"]
+            if raw_remote_url is None
+            else _normalize_remote_converter_url(raw_remote_url)
+        )
+        if mode == "remote" and not remote_url:
+            raise HTTPException(
+                status_code=422,
+                detail="remote_converter_url must be an http(s) URL when converter_mode is remote",
+            )
+        raw_api_key = data.get("remote_converter_api_key") if isinstance(data, dict) else None
+        api_key = current["remote_converter_api_key"]
+        if isinstance(raw_api_key, str) and raw_api_key.strip():
+            api_key = raw_api_key
+        settings = {
+            "demucs_model": model,
+            "converter_mode": mode,
+            "remote_converter_url": remote_url,
+            "remote_converter_api_key": api_key.strip() if isinstance(api_key, str) else "",
+        }
+        _save_settings(settings)
+        return _settings_payload(settings)
+
     async def _enqueue_one(filename: str, split: bool, *, reconvert: bool = False,
-                            dlc_root: Path | None = None) -> dict:
+                            dlc_root: Path | None = None,
+                            demucs_model: str | None = None,
+                            converter_mode: str | None = None,
+                            remote_converter_url: str | None = None) -> dict:
         """Shared enqueue body. Returns either `{ok, filename, job_id}` on
         success or `{skipped, filename, reason}` on skip. Validates filename
         shape, dedupes against in-progress jobs, optionally honors the
@@ -733,7 +1066,7 @@ def setup(app: FastAPI, context: dict) -> None:
             return {"skipped": True, "filename": filename, "reason": "not_psarc"}
         if dlc_root is None:
             get_dlc = _context.get("get_dlc_dir")
-            dlc_root = get_dlc() if callable(get_dlc) else None
+            dlc_root = _coerce_path(get_dlc() if callable(get_dlc) else None)
         if dlc_root is None:
             return {"skipped": True, "filename": filename, "reason": "not_found"}
 
@@ -758,6 +1091,15 @@ def setup(app: FastAPI, context: dict) -> None:
 
         job_id = uuid.uuid4().hex[:8]
         meta = validated["meta"]
+        settings = _load_settings()
+        demucs_model = _normalize_demucs_model(demucs_model) or settings["demucs_model"]
+        converter_mode = _normalize_converter_mode(converter_mode) or settings["converter_mode"]
+        remote_converter_url = (
+            _normalize_remote_converter_url(remote_converter_url)
+            or settings["remote_converter_url"]
+        )
+        if converter_mode == "remote" and not remote_converter_url:
+            return {"skipped": True, "filename": filename, "reason": "remote_not_configured"}
         job = {
             "id": job_id,
             "filename": filename,
@@ -768,6 +1110,11 @@ def setup(app: FastAPI, context: dict) -> None:
             "message": "",
             "output_path": "",
             "demucs_skipped": False,
+            "demucs_model": demucs_model,
+            "converter_mode": converter_mode,
+            "remote_converter_url": remote_converter_url,
+            "remote_job_id": "",
+            "stem_separation": None,
             # Pre-initialize the result_* keys so `_run_job_sync` only
             # mutates values, never adds new keys. The save-time snapshot
             # iterates each job dict, so a worker-thread `job["result_x"] = ...`
@@ -817,6 +1164,7 @@ def setup(app: FastAPI, context: dict) -> None:
             "already_queued": "already queued",
             "already_running": "already queued",
             "already_converted": "sloppak already exists (pass reconvert=true to override)",
+            "remote_not_configured": "remote converter is not configured",
         }.get(result["reason"], result["reason"])
         out: dict = {"error": msg}
         if "job_id" in result:
@@ -869,7 +1217,7 @@ def setup(app: FastAPI, context: dict) -> None:
         split = bool(data.get("split", True))
         reconvert = bool(data.get("reconvert", False))
         get_dlc = _context.get("get_dlc_dir")
-        dlc_root: Path | None = get_dlc() if callable(get_dlc) else None
+        dlc_root = _coerce_path(get_dlc() if callable(get_dlc) else None)
 
         enqueued: list[dict] = []
         skipped: list[dict] = []
@@ -992,18 +1340,33 @@ def setup(app: FastAPI, context: dict) -> None:
                     latest_ts = latest[fn].get("created_at") or 0
                     if job_ts > latest_ts:
                         latest[fn] = job
-        failed_jobs: list[tuple[str, bool]] = [
-            (j["filename"], j.get("split", False)) for j in latest.values()
+        failed_jobs: list[tuple[str, bool, str, str, str]] = [
+            (
+                j["filename"],
+                j.get("split", False),
+                _job_demucs_model(j),
+                _job_converter_mode(j),
+                _job_remote_converter_url(j),
+            )
+            for j in latest.values()
         ]
         get_dlc = _context.get("get_dlc_dir")
-        dlc_root: Path | None = get_dlc() if callable(get_dlc) else None
+        dlc_root = _coerce_path(get_dlc() if callable(get_dlc) else None)
         enqueued: list[dict] = []
         skipped: list[dict] = []
-        for fn, split in failed_jobs:
+        for fn, split, demucs_model, converter_mode, remote_converter_url in failed_jobs:
             # Use reconvert=True so jobs that failed *after* the .sloppak
             # was written (e.g. during stem splitting) are not silently
             # skipped by the already_converted gate.
-            result = await _enqueue_one(fn, split, reconvert=True, dlc_root=dlc_root)
+            result = await _enqueue_one(
+                fn,
+                split,
+                reconvert=True,
+                dlc_root=dlc_root,
+                demucs_model=demucs_model,
+                converter_mode=converter_mode,
+                remote_converter_url=remote_converter_url,
+            )
             if "ok" in result:
                 enqueued.append({"filename": result["filename"], "job_id": result["job_id"]})
             else:
@@ -1114,7 +1477,7 @@ def setup(app: FastAPI, context: dict) -> None:
         # the result here agrees with what the bulk enqueue would
         # actually do.
         get_dlc = _context.get("get_dlc_dir")
-        dlc_root: Path | None = get_dlc() if callable(get_dlc) else None
+        dlc_root = _coerce_path(get_dlc() if callable(get_dlc) else None)
         if dlc_root is None:
             return {"filenames": [], "count": 0,
                     "error": "DLC folder not configured"}

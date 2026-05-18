@@ -3,3 +3,4 @@ torch
 torchaudio
 demucs
 soundfile
+requests>=2.31.0
