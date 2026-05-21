@@ -38,6 +38,8 @@ Model weights (~50 MB per model) cache to `/config/torch_cache` so they're not r
 3. A floating panel in the lower-right tracks every active job. Keep playing other songs; conversion runs out-of-band.
 4. When the job completes, the library refreshes automatically and the new `.sloppak` appears. Use the companion [Stems](https://github.com/topkoa/slopsmith-plugin-stems) plugin to mix its stems live during playback.
 
+Want to tweak the converted output — record your own rhythm take, fix a bad Demucs split, edit metadata or cover art? See [Hand-editing a sloppak](https://github.com/byrongamatos/slopsmith/blob/main/docs/sloppak-hand-editing.md) in the core repo for a step-by-step user guide.
+
 PSARCs whose tuning is not E Standard will convert fine — use the core Retune feature on the original PSARC first if you want to normalize tuning before converting.
 
 ## How it works
