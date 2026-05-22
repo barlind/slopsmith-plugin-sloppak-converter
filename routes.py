@@ -52,9 +52,18 @@ from sloppak_convert import (  # noqa: E402
 
 def _split_available() -> bool:
     """Stem splitting can run if either local demucs is importable
-    or a remote demucs server is configured. Centralized so the
+    or a remote demucs/converter server is configured. Centralized so the
     job-queue gate and the module-load status log stay in sync."""
-    return demucs_available() or _demucs_server_url() is not None
+    if demucs_available() or _demucs_server_url() is not None:
+        return True
+    try:
+        settings = _load_settings()
+    except Exception:
+        return False
+    return (
+        settings.get("converter_mode") == "remote"
+        and bool(settings.get("remote_converter_url"))
+    )
 
 
 def _cleanup_stale_torchcodec() -> None:
@@ -1247,7 +1256,7 @@ def setup(app: FastAPI, context: dict) -> None:
         # Same rationale as `pause_queue` (commit f4b5035).
         return {
             "jobs": [_public_job(j) for j in _jobs.values()],
-            "demucs_available": demucs_available(),
+            "demucs_available": _split_available(),
             "paused": _resume_event is not None and not _resume_event.is_set(),
         }
 
@@ -1314,7 +1323,7 @@ def setup(app: FastAPI, context: dict) -> None:
             await _broadcast({
                 "type": "snapshot",
                 "jobs": [_public_job(j) for j in _jobs.values()],
-                "demucs_available": demucs_available(),
+                "demucs_available": _split_available(),
                 "paused": _resume_event is not None and not _resume_event.is_set(),
             })
         return {"cancelled": n}
@@ -1400,7 +1409,7 @@ def setup(app: FastAPI, context: dict) -> None:
         await _broadcast({
             "type": "snapshot",
             "jobs": [_public_job(j) for j in _jobs.values()],
-            "demucs_available": demucs_available(),
+            "demucs_available": _split_available(),
             "paused": _resume_event is not None and not _resume_event.is_set(),
         })
         return {"cleared": cleared}
@@ -1495,7 +1504,7 @@ def setup(app: FastAPI, context: dict) -> None:
             await ws.send_json({
                 "type": "snapshot",
                 "jobs": [_public_job(j) for j in _jobs.values()],
-                "demucs_available": demucs_available(),
+                "demucs_available": _split_available(),
                 "paused": _resume_event is not None and not _resume_event.is_set(),
             })
             while True:

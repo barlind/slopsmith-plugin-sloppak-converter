@@ -463,10 +463,11 @@
         if (!selected.size) return;
         const filenames = [...selected];
         try {
+            const split = await refreshSplitAvailability();
             const r = await fetch(`${API}/enqueue_bulk`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ filenames, split: demucsAvailable, reconvert: reconvertOpt }),
+                body: JSON.stringify({ filenames, split, reconvert: reconvertOpt }),
             });
             if (!r.ok) {
                 console.warn(`[sloppak_converter] enqueue_bulk HTTP ${r.status}`);
@@ -536,10 +537,11 @@
                 return;
             }
             if (!confirm(`Enqueue ${filenames.length} PSARCs for conversion?`)) return;
+            const split = await refreshSplitAvailability();
             const er = await fetch(`${API}/enqueue_bulk`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ filenames, split: demucsAvailable, reconvert: reconvertOpt }),
+                body: JSON.stringify({ filenames, split, reconvert: reconvertOpt }),
             });
             if (!er.ok) {
                 alert(`Failed to enqueue: ${er.status} ${er.statusText}`);
@@ -622,12 +624,23 @@
 
     // ── API calls ─────────────────────────────────────────────────────────────
 
+    async function refreshSplitAvailability() {
+        try {
+            const r = await fetch(`${API}/jobs`);
+            if (!r.ok) return demucsAvailable;
+            const data = await r.json();
+            demucsAvailable = !!data.demucs_available;
+        } catch (_) {}
+        return demucsAvailable;
+    }
+
     async function enqueue(filename) {
         try {
+            const split = await refreshSplitAvailability();
             const r = await fetch(`${API}/enqueue`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ filename, split: demucsAvailable }),
+                body: JSON.stringify({ filename, split }),
             });
             const data = await r.json();
             if (data.error) {

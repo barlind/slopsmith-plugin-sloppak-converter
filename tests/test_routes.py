@@ -441,6 +441,28 @@ def test_settings_remote_converter_persist(plugin_routes, tmp_path):
     assert settings["remote_converter_api_key"] == "secret"
 
 
+def test_jobs_reports_remote_converter_as_split_available(plugin_routes, monkeypatch, tmp_path):
+    dlc = tmp_path / "dlc"
+    dlc.mkdir()
+    monkeypatch.setattr(plugin_routes, "demucs_available", lambda: False)
+    monkeypatch.setattr(plugin_routes, "_demucs_server_url", lambda: None)
+    app = _build_app_with_dlc(plugin_routes, dlc)
+    client = TestClient(app)
+    with client:
+        r = client.get("/api/plugins/sloppak_converter/jobs")
+        assert r.json()["demucs_available"] is False
+
+        r = client.post("/api/plugins/sloppak_converter/settings", json={
+            "demucs_model": "htdemucs_6s",
+            "converter_mode": "remote",
+            "remote_converter_url": "http://127.0.0.1:7865",
+        })
+        assert r.status_code == 200
+
+        r = client.get("/api/plugins/sloppak_converter/jobs")
+        assert r.json()["demucs_available"] is True
+
+
 def test_settings_reject_invalid_model(plugin_routes, tmp_path):
     dlc = tmp_path / "dlc"
     dlc.mkdir()
