@@ -118,6 +118,7 @@ _cleanup_stale_torchcodec()
 
 _DEFAULT_DEMUCS_MODEL = "htdemucs_6s"
 _DEMUCS_SPLIT_MODEL = _DEFAULT_DEMUCS_MODEL
+_STEM_SEPARATION_VERSION = "1.0.0"
 _DEFAULT_CONVERTER_MODE = "local"
 _SUPPORTED_CONVERTER_MODES = ("local", "remote")
 _SETTINGS_FILENAME = "sloppak_converter_settings.json"
@@ -333,6 +334,7 @@ def _stem_separation_metadata(model: str) -> dict[str, str]:
     return {
         "engine": "demucs",
         "model": model,
+        "version": _STEM_SEPARATION_VERSION,
     }
 
 

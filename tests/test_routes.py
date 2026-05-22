@@ -547,7 +547,7 @@ def test_remote_converter_worker_downloads_sloppak(plugin_routes, monkeypatch, t
                     "job_id": "remote1",
                     "progress": 100,
                     "sloppak": {"url": "/convert/download/remote1", "size": 10},
-                    "stem_separation": {"engine": "demucs", "model": "htdemucs_ft"},
+                    "stem_separation": {"engine": "demucs", "model": "htdemucs_ft", "version": "1.0.0"},
                 })
             return _Response(content=b"remote-zip")
 
@@ -571,7 +571,7 @@ def test_remote_converter_worker_downloads_sloppak(plugin_routes, monkeypatch, t
     out_path = dlc / "sloppak" / "remote.sloppak"
     assert out_path.read_bytes() == b"remote-zip"
     assert job["remote_job_id"] == "remote1"
-    assert job["stem_separation"] == {"engine": "demucs", "model": "htdemucs_ft"}
+    assert job["stem_separation"] == {"engine": "demucs", "model": "htdemucs_ft", "version": "1.0.0"}
     assert calls[0][0] == "post"
     assert calls[0][2] == {"split": "true", "model": "htdemucs_ft"}
     assert calls[0][3] == {"X-API-Key": "secret"}
@@ -1055,7 +1055,7 @@ def test_stamp_stem_separation_metadata_updates_packed_manifest(plugin_routes, t
         zf.writestr("manifest.yaml", yaml.safe_dump(manifest, sort_keys=False))
         zf.writestr("stems/guitar.ogg", b"audio")
 
-    metadata = {"engine": "demucs", "model": "htdemucs_6s"}
+    metadata = {"engine": "demucs", "model": "htdemucs_6s", "version": "1.0.0"}
     plugin_routes._stamp_stem_separation_metadata(sloppak_path, metadata)
 
     stamped = _read_zip_manifest(sloppak_path)
@@ -1091,7 +1091,7 @@ def test_run_job_sync_stamps_demucs_model_after_split(plugin_routes, monkeypatch
     }
     plugin_routes._run_job_sync(job)
 
-    expected = {"engine": "demucs", "model": "htdemucs_ft"}
+    expected = {"engine": "demucs", "model": "htdemucs_ft", "version": "1.0.0"}
     assert split_call["model"] == "htdemucs_ft"
     assert job["stem_separation"] == expected
     manifest = _read_zip_manifest(Path(job["output_path"]))

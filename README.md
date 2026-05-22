@@ -17,7 +17,7 @@ A plugin for [Slopsmith](https://github.com/byrongamatos/slopsmith) that convert
 - **Optional Demucs stem splitting** — splits the mixed audio into stems using the configured Demucs model. Defaults to `htdemucs_6s` for guitar / piano-aware splits. Falls back to a single-stem sloppak if Demucs isn't installed.
 - **Configurable stem model** — choose `htdemucs_6s`, `htdemucs_ft`, `htdemucs`, or `mdx_extra` from Slopsmith Settings. Each queued job snapshots the selected model so retries and restarts stay deterministic.
 - **Remote conversion mode** — point the plugin at a Slopsmith Demucs Server with `/convert` enabled. Queued PSARCs are uploaded, converted/cached remotely, then downloaded back into `DLC_DIR/sloppak/`.
-- **Stem metadata in manifests** — split sloppaks record `stem_separation.engine` and `stem_separation.model` so artifacts can be compared or cached by the separation model that produced them.
+- **Stem metadata in manifests** — split sloppaks record `stem_separation.engine`, `stem_separation.model`, and semver `stem_separation.version` so artifacts can be compared or cached by the separation model and artifact schema that produced them.
 - **Output isolation** — generated sloppaks land in `DLC_DIR/sloppak/` so they stay separate from your source CDLC
 
 ## Installation
@@ -70,7 +70,7 @@ The worker runs the actual conversion in a thread-pool executor and pushes progr
 1. **Extract** — unpack the PSARC, parse arrangements, decode audio
 2. **Convert** — WEM → OGG via `vgmstream-cli` → `ffmpeg libvorbis`
 3. **Write** — manifest.yaml, arrangements/*.json, lyrics.json, cover.jpg, stems/full.ogg
-4. **Split** (optional) — shell out to `python -m demucs -n <configured model>`, repackage the split stems, remove `full.ogg`, and stamp `stem_separation: {engine: demucs, model: <configured model>}` into the manifest
+4. **Split** (optional) — shell out to `python -m demucs -n <configured model>`, repackage the split stems, remove `full.ogg`, and stamp `stem_separation: {engine: demucs, model: <configured model>, version: 1.0.0}` into the manifest
 5. **Pack** — zip the directory (or emit directory form) into `DLC_DIR/sloppak/<name>.sloppak`
 
 In remote mode, the worker uploads the PSARC to `POST <remote>/convert?split=<bool>&model=<model>`, polls `GET <remote>/convert/jobs/<job_id>`, downloads the completed `.sloppak`, and then indexes it in the local library exactly like a local conversion. The remote server owns artifact caching; the plugin keeps the local queue UI and output placement.
@@ -85,7 +85,7 @@ Injects a Convert button into every library card via a `MutationObserver` that c
 - **GPU-accelerated alternative** — for faster stem splitting, you can use the standalone [Slopsmith Demucs Server](https://github.com/byrongamatos/slopsmith-demucs-server) which runs on a separate machine with a CUDA GPU. It provides GPU-accelerated source separation via a REST API and also supports lyrics alignment via Whisper.
 - **Fallback** — if Demucs fails to import at runtime (e.g. install still in progress), the plugin reports `demucs_available: false` in its snapshot and the Convert button falls back to producing a single-stem sloppak with a visible warning. The user can re-run the job later once Demucs is available.
 - **Model choice** — `htdemucs_6s` is the default 6-source variant that includes guitar and piano as distinct outputs, which is what guitar-focused Slopsmith users want. `htdemucs_ft`, `htdemucs`, and `mdx_extra` are available from the plugin settings panel for four-stem workflows or comparison runs.
-- **Manifest metadata** — successful split jobs add a top-level `stem_separation` block to `manifest.yaml` with `engine: demucs` and the exact model used. Non-split sloppaks omit this key.
+- **Manifest metadata** — successful split jobs add a top-level `stem_separation` block to `manifest.yaml` with `engine: demucs`, the exact model used, and semver `version: 1.0.0`. Non-split sloppaks omit this key. Bump the major version when a change means existing split sloppaks should be regenerated.
 
 ## Requirements
 
